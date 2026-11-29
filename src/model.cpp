@@ -8,6 +8,7 @@
 #include <cmath>
 #include <numbers>
 #include <algorithm>
+#include <omp.h>
 
 RunState::RunState(const Config & c)
     : x(static_cast<size_t>(c.dim)),
@@ -184,6 +185,7 @@ void softmax(std::span<float> x) {
 
 // o (d) = w (d, n) @ x (n)
 void matmul(std::vector<float> & o, const std::vector<float> & x, std::span<const float> w, int n, int d) {
+    #pragma omp parallel for
     for (int i = 0; i < d; i++) {
         float sum = 0.0f;
         for (int j = 0; j < n; j++) {
@@ -249,6 +251,9 @@ std::vector<float> & forward(const Model & model, RunState & state, int token, i
         std::ranges::copy(state.v, cache.value.begin() + cache_offset);
 
         std::ranges::fill(state.xb, 0.0f);
+
+        // slower on stories15M (6 heads, one more fork-join per layer), kept for models with more heads or longer context
+        #pragma omp parallel for
         for (int h = 0; h < config.n_heads; h++) {
             const int q_i            = h * head_dim;
             const int a_i            = h * config.seq_len;
