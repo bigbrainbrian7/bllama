@@ -187,9 +187,23 @@ void softmax(std::span<float> x) {
 void matmul(std::vector<float> & o, const std::vector<float> & x, std::span<const float> w, int n, int d) {
     #pragma omp parallel for
     for (int i = 0; i < d; i++) {
+        const float * row = w.data() + static_cast<size_t>(i) * n;
+
+        // 8 independent partial sums, so the compiler can map them onto one 8-wide register
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        int j = 0;
+        for (; j + 8 <= n; j += 8) {
+            for (int k = 0; k < 8; k++) {
+                acc[k] += row[j + k] * x[j + k];
+            }
+        }
+
         float sum = 0.0f;
-        for (int j = 0; j < n; j++) {
-            sum += w[static_cast<size_t>(i) * n + j] * x[j];
+        for (int k = 0; k < 8; k++) {
+            sum += acc[k];
+        }
+        for (; j < n; j++) {
+            sum += row[j] * x[j];
         }
 
         o[i] = sum;

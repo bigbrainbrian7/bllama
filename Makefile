@@ -1,7 +1,7 @@
 CXX ?= c++
 CXXFLAGS ?= -O2 -g
 # override keeps required flags when CXXFLAGS/CPPFLAGS are set on the command line.
-override CXXFLAGS += -std=c++20 -Wall -Wextra -fopenmp
+override CXXFLAGS += -std=c++20 -Wall -Wextra -fopenmp -march=native
 # Emit .d files so edits to headers rebuild the objects that include them.
 override CPPFLAGS += -MMD -MP
 
