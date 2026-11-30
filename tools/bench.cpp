@@ -107,24 +107,30 @@ int main(int argc, char ** argv) {
     const int token_gen = n_prompt > 0 ? prompt.back() : Tokenizer::bos_id;
 
     // untimed warmup: touch every weight so mmap page faults (and CUDA first-launch setup) stay out of the numbers
+    trace_push("warmup");
     forward(model, state, token_gen, 0);
+    trace_pop();
 
     std::vector<double> t_prompt(static_cast<size_t>(n_rep));
     std::vector<double> t_gen(static_cast<size_t>(n_rep) * n_gen);
 
     // kv cache needs no reset: forward() writes pos before it reads 0..pos
     for (int r = 0; r < n_rep; r++) {
+        trace_push("prefill");
         const auto t0 = bench_clock::now();
         for (int pos = 0; pos < n_prompt; pos++) {
             forward(model, state, prompt[pos], pos);
         }
         t_prompt[r] = seconds(bench_clock::now() - t0);
+        trace_pop();
 
+        trace_push("generate");
         for (int i = 0; i < n_gen; i++) {
             const auto ts = bench_clock::now();
             forward(model, state, token_gen, n_prompt + i);
             t_gen[static_cast<size_t>(r) * n_gen + i] = seconds(bench_clock::now() - ts);
         }
+        trace_pop();
     }
 
     std::printf("model: %s  backend=%s  dim=%d n_layers=%d n_heads=%d seq_len=%d  reps=%d\n\n",

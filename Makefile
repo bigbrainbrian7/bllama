@@ -23,7 +23,7 @@ CUDA_HOME ?= /usr/local/cuda
 NVCC      ?= $(CUDA_HOME)/bin/nvcc
 NVCCFLAGS ?= -O2 -g -arch=native
 override NVCCFLAGS += -std=c++20 -Xcompiler -Wall,-Wextra,-march=native
-override CPPFLAGS  += -DBLLAMA_CUDA
+override CPPFLAGS  += -DBLLAMA_CUDA -I$(CUDA_HOME)/include
 OBJECTS += $(patsubst src/%.cu,$(BUILD_DIR)/%.o,$(wildcard src/*.cu))
 LDLIBS  += -L$(CUDA_HOME)/lib64 -lcudart
 endif

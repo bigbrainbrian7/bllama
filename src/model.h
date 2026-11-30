@@ -3,6 +3,24 @@
 #include <string>
 #include <vector>
 #include <span>
+#ifdef BLLAMA_CUDA
+#include <nvtx3/nvToolsExt.h>
+#endif // BLLAMA_CUDA
+
+// named ranges on the CPU thread rows of an nsys timeline, no-ops in a build without CUDA
+inline void trace_push(const char * name) {
+#ifdef BLLAMA_CUDA
+    nvtxRangePushA(name);
+#else
+    (void) name;
+#endif // BLLAMA_CUDA
+}
+
+inline void trace_pop() {
+#ifdef BLLAMA_CUDA
+    nvtxRangePop();
+#endif // BLLAMA_CUDA
+}
 
 // field order matches the llama2.c checkpoint header
 struct Config {

@@ -237,6 +237,9 @@ std::vector<float> & forward_cuda(const Model & model, RunState & state, int tok
     const int head_dim = dim / config.n_heads;
     const int kv_dim   = config.n_kv_heads * head_dim;
 
+    trace_push("forward cuda");
+    // the CPU only queues work here, the GPU runs it later
+    trace_push("launch kernels");
     device_copy_async_cuda(state.x.data(), model.token_embedding_table.data() + static_cast<size_t>(token) * dim, dim);
 
     for (const auto & block: model.blocks) {
@@ -270,7 +273,12 @@ std::vector<float> & forward_cuda(const Model & model, RunState & state, int tok
 
     rmsnorm_cuda(state.x, state.x, model.rms_final_weight);
     matmul_cuda(state.logits_device, state.x, model.wcls, dim, config.vocab_size);
+    trace_pop();
+
     // blocking copy, so it also waits for every kernel queued above
+    trace_push("wait for gpu + copy logits");
     device_copy_from_cuda(state.logits.data(), state.logits_device.data(), state.logits.size());
+    trace_pop();
+    trace_pop();
     return state.logits;
 }

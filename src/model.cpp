@@ -365,11 +365,13 @@ static std::vector<float> & forward_cpu(const Model & model, RunState & state, i
     const int head_dim = dim / config.n_heads;
     const int kv_dim   = config.n_kv_heads * head_dim;
 
+    trace_push("forward cpu");
     auto content_row = model.token_embedding_table.subspan(static_cast<size_t>(token) * dim, dim);
     std::ranges::copy(content_row, state.x.begin());
 
     for (const auto & block: model.blocks) {
         LayerCache & cache = state.kv_cache[static_cast<size_t>(block._layer_i)];
+        trace_push("attention");
         rmsnorm(state.xb, state.x, block._rms_attention_weights);
 
         matmul(state.q, state.xb, block._wq, dim, dim);
@@ -388,7 +390,9 @@ static std::vector<float> & forward_cpu(const Model & model, RunState & state, i
         for (int i = 0; i < dim; i++) {
             state.x[i] += state.xb2[i];
         }
+        trace_pop();
 
+        trace_push("ffn");
         rmsnorm(state.xb, state.x, block._rms_ffn_weights);
         matmul(state.hb,  state.xb, block._w1, dim, config.hidden_dim);
         matmul(state.hb2, state.xb, block._w3, dim, config.hidden_dim);
@@ -399,10 +403,14 @@ static std::vector<float> & forward_cpu(const Model & model, RunState & state, i
         for (int i = 0; i < dim; i++) {
             state.x[i] += state.xb[i];
         }
+        trace_pop();
     }
 
+    trace_push("classifier");
     rmsnorm(state.x, state.x, model.rms_final_weight);
     matmul(state.logits, state.x, model.wcls, dim, config.vocab_size);
+    trace_pop();
+    trace_pop();
     return state.logits;
 }
 
