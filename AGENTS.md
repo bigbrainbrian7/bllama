@@ -17,6 +17,8 @@
     const enum rope_type type;
     ```
 
+- Structs that own memory record their `device`. Entry points such as `forward()` assert that all inputs are on the same device; code past the entry point trusts it
+- Structs that free memory in their destructor delete the copy constructor and copy assignment, so a copy cannot free the same memory twice
 - Try to follow the existing patterns in the code (indentation, spaces, etc.). In case of doubt use `clang-format` (from clang-tools v15+) to format the added code
 - For anything not covered in the current guidelines, refer to the [C++ Core Guidelines](https://isocpp.github.io/CppCoreGuidelines/CppCoreGuidelines)
 
@@ -60,6 +62,8 @@
     - The `<noun>` can be omitted if not necessary
     - The `_context` suffix of the `<class>` is optional. Use it to disambiguate symbols when needed
     - Use `init`/`free` for constructor/destructor `<action>`
+
+- Functions that run on the GPU use the `_cuda` suffix, e.g. `matmul_cuda()`, `forward_cuda()`
 
 - Use the `_t` suffix when a type is supposed to be opaque to the user - it's not relevant to them if it is a struct or anything else
 

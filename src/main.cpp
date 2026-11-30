@@ -3,8 +3,11 @@
 #include "sampler.h"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <string>
 #include <unistd.h>
 #include <vector>
@@ -81,11 +84,32 @@ void generate(const Model & model, RunState & state, const Tokenizer & tokenizer
 }
 
 
-int main() {
+int main(int argc, char ** argv) {
     constexpr float temperature = 1.0f;
 
-    Model     model("./models/stories15M.bin");
-    RunState  state(model.config);
+    device_type device = DEVICE_TYPE_CPU;
+    for (int i = 1; i < argc; i++) {
+        if (std::strcmp(argv[i], "-b") == 0 && i + 1 < argc && std::strcmp(argv[i + 1], "cpu") == 0) {
+            device = DEVICE_TYPE_CPU;
+            i++;
+        } else if (std::strcmp(argv[i], "-b") == 0 && i + 1 < argc && std::strcmp(argv[i + 1], "cuda") == 0) {
+            device = DEVICE_TYPE_CUDA;
+            i++;
+        } else {
+            std::fprintf(stderr, "usage: %s [-b cpu|cuda] < prompt.txt\n", argv[0]);
+            return EXIT_FAILURE;
+        }
+    }
+
+    Model model_host("./models/stories15M.bin");
+    // weights are copied to the device once, model_host is the source
+    std::unique_ptr<Model> model_device;
+    if (device != DEVICE_TYPE_CPU) {
+        model_device = std::make_unique<Model>(model_host, device);
+    }
+    const Model & model = model_device ? *model_device : model_host;
+
+    RunState  state(model.config, device);
     Tokenizer tokenizer("./models/tokenizer.bin", model.config.vocab_size);
     Sampler   sampler(model.config.vocab_size, temperature, std::random_device{}());
 

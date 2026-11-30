@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -16,8 +17,9 @@ static double seconds(bench_clock::duration d) {
 
 static void print_usage(const char * argv0) {
     std::fprintf(stderr,
-        "usage: %s [-m model.bin] [-p n_prompt] [-n n_gen] [-r n_rep] [-i interval]\n"
+        "usage: %s [-m model.bin] [-b backend] [-p n_prompt] [-n n_gen] [-r n_rep] [-i interval]\n"
         "  -m  model checkpoint (default ./models/stories15M.bin)\n"
+        "  -b  cpu or cuda (default cpu)\n"
         "  -p  number of prompt tokens (default 64)\n"
         "  -n  number of generated tokens (default 128)\n"
         "  -r  repetitions (default 5)\n"
@@ -41,6 +43,7 @@ static void mean_sd(const std::vector<double> & v, double & mean, double & sd) {
 
 int main(int argc, char ** argv) {
     const char * model_path = "./models/stories15M.bin";
+    const char * backend    = "cpu";
     int n_prompt = 64;
     int n_gen    = 128;
     int n_rep    = 5;
@@ -50,6 +53,8 @@ int main(int argc, char ** argv) {
         const bool has_val = i + 1 < argc;
         if (std::strcmp(argv[i], "-m") == 0 && has_val) {
             model_path = argv[++i];
+        } else if (std::strcmp(argv[i], "-b") == 0 && has_val) {
+            backend = argv[++i];
         } else if (std::strcmp(argv[i], "-p") == 0 && has_val) {
             n_prompt = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "-n") == 0 && has_val) {
@@ -69,8 +74,22 @@ int main(int argc, char ** argv) {
         return EXIT_FAILURE;
     }
 
-    Model    model(model_path);
-    RunState state(model.config);
+    device_type device = DEVICE_TYPE_CPU;
+    if (std::strcmp(backend, "cuda") == 0) {
+        device = DEVICE_TYPE_CUDA;
+    } else if (std::strcmp(backend, "cpu") != 0) {
+        std::fprintf(stderr, "error: unknown backend %s, expected cpu or cuda\n", backend);
+        return EXIT_FAILURE;
+    }
+
+    Model model_host(model_path);
+    // weights are copied to the device once, model_host is the source
+    std::unique_ptr<Model> model_device;
+    if (device != DEVICE_TYPE_CPU) {
+        model_device = std::make_unique<Model>(model_host, device);
+    }
+    const Model & model = model_device ? *model_device : model_host;
+    RunState state(model.config, device);
     const Config & c = model.config;
 
     if (n_prompt + n_gen > c.seq_len) {
@@ -87,7 +106,7 @@ int main(int argc, char ** argv) {
     }
     const int token_gen = n_prompt > 0 ? prompt.back() : Tokenizer::bos_id;
 
-    // untimed warmup: touch every weight so mmap page faults stay out of the numbers
+    // untimed warmup: touch every weight so mmap page faults (and CUDA first-launch setup) stay out of the numbers
     forward(model, state, token_gen, 0);
 
     std::vector<double> t_prompt(static_cast<size_t>(n_rep));
@@ -108,8 +127,8 @@ int main(int argc, char ** argv) {
         }
     }
 
-    std::printf("model: %s  dim=%d n_layers=%d n_heads=%d seq_len=%d  reps=%d\n\n",
-        model_path, c.dim, c.n_layers, c.n_heads, c.seq_len, n_rep);
+    std::printf("model: %s  backend=%s  dim=%d n_layers=%d n_heads=%d seq_len=%d  reps=%d\n\n",
+        model_path, backend, c.dim, c.n_layers, c.n_heads, c.seq_len, n_rep);
     std::printf("%-8s %s\n", "test", "t/s (mean +- sd)");
 
     std::vector<double> tps(static_cast<size_t>(n_rep));

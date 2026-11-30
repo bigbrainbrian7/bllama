@@ -15,25 +15,38 @@ struct Config {
     int seq_len;
 };
 
-struct LayerCache {
-    std::vector<float> key;   // (seq_len, kv_dim)
-    std::vector<float> value; // (seq_len, kv_dim)
+enum device_type {
+    DEVICE_TYPE_CPU  = 0,
+    DEVICE_TYPE_CUDA = 1,
 };
 
-struct RunState {
-    std::vector<float>      x;        // (dim)
-    std::vector<float>      xb;       // (dim)
-    std::vector<float>      xb2;      // (dim)
-    std::vector<float>      hb;       // (hidden_dim) GLU gate
-    std::vector<float>      hb2;      // (hidden_dim) GLU up
-    std::vector<float>      q;        // (n_heads * head_dim)
-    std::vector<float>      k;        // (n_kv_heads * head_dim)
-    std::vector<float>      v;        // (n_kv_heads * head_dim)
-    std::vector<float>      att;      // (n_heads, seq_len)
-    std::vector<float>      logits;   // (vocab_size)
-    std::vector<LayerCache> kv_cache; // (n_layers)
+struct LayerCache {
+    std::span<float> key;   // (seq_len, kv_dim)
+    std::span<float> value; // (seq_len, kv_dim)
+};
 
-    explicit RunState(const Config & c);
+// all buffers are views into one allocation on device; logits stay on the host for both devices
+struct RunState {
+    device_type             device;
+    float *                 data;
+    size_t                  size;     // floats in data
+    std::span<float>        x;        // (dim)
+    std::span<float>        xb;       // (dim)
+    std::span<float>        xb2;      // (dim)
+    std::span<float>        hb;       // (hidden_dim) GLU gate
+    std::span<float>        hb2;      // (hidden_dim) GLU up
+    std::span<float>        q;        // (n_heads * head_dim)
+    std::span<float>        k;        // (n_kv_heads * head_dim)
+    std::span<float>        v;        // (n_kv_heads * head_dim)
+    std::span<float>        att;      // (n_heads, seq_len)
+    std::vector<LayerCache> kv_cache;      // (n_layers)
+    std::span<float>        logits_device; // (vocab_size) empty on CPU, which writes logits directly
+    std::vector<float>      logits;        // (vocab_size)
+
+    explicit RunState(const Config & c, device_type device = DEVICE_TYPE_CPU);
+    ~RunState();
+    RunState(const RunState &)             = delete;
+    RunState & operator=(const RunState &) = delete;
 };
 
 struct Block {
@@ -67,23 +80,51 @@ struct Block {
     std::span<const float> _w3;
 };
 
+// spans point into data, which lives on device
 struct Model {
+    device_type            device;
     Config                 config;
     std::vector<Block>     blocks;
     std::span<const float> token_embedding_table; // (vocab_size, dim)
     std::span<const float> rms_final_weight;      // (dim)
     std::span<const float> wcls;                  // (vocab_size, dim), may alias token_embedding_table
-    int                    fd;
-    float *                data;                  // mmap of the checkpoint
-    size_t                 size;
+    int                    fd;                    // -1 when data is not an mmap
+    float *                data;                  // mmap of the checkpoint, or a copy on device
+    size_t                 size;                  // bytes in data
 
     explicit Model(const char * checkpoint);
+    Model(const Model & host, device_type device); // copies the weights of a CPU model to device
+    ~Model();
+    Model(const Model &)             = delete;
+    Model & operator=(const Model &) = delete;
 };
 
-void rmsnorm(std::vector<float> & o, const std::vector<float> & x, std::span<const float> weights);
+void rmsnorm(std::span<float> o, std::span<const float> x, std::span<const float> weights);
 void softmax(std::span<float> x);
-void matmul (std::vector<float> & o, const std::vector<float> & x, std::span<const float> w, int n, int d);
-void rope   (std::vector<float> & q, std::vector<float> & k, int pos, int head_dim);
-void swiglu (std::vector<float> & gate, const std::vector<float> & up);
+void matmul (std::span<float> o, std::span<const float> x, std::span<const float> w, int n, int d);
+void rope   (std::span<float> q, std::span<float> k, int pos, int head_dim);
+void swiglu (std::span<float> gate, std::span<const float> up);
 
+// per head: xb = softmax(q . key[0..pos] / sqrt(head_dim)) . value[0..pos], att is (n_heads, seq_len) scratch
+void attention(std::span<float> xb, std::span<float> att, std::span<const float> q, std::span<const float> key, std::span<const float> value, int pos, int n_heads, int n_kv_heads, int seq_len);
+
+// dispatches on model.device, returns once logits are on the host
 std::vector<float> & forward(const Model & model, RunState & state, int token, int pos);
+
+#ifdef BLLAMA_CUDA
+// defined in model-cuda.cu, all pointers and spans are device memory
+float * device_alloc_cuda(size_t n);
+void    device_free_cuda(float * ptr);
+void    device_copy_to_cuda  (float * dst, const float * src, size_t n);
+void    device_copy_from_cuda(float * dst, const float * src, size_t n);
+
+// same math as the CPU kernels; async on the default stream, a copy back to the host waits for them
+void rmsnorm_cuda  (std::span<float> o, std::span<const float> x, std::span<const float> weights);
+void matmul_cuda   (std::span<float> o, std::span<const float> x, std::span<const float> w, int n, int d);
+void rope_cuda     (std::span<float> q, std::span<float> k, int pos, int head_dim);
+void swiglu_cuda   (std::span<float> gate, std::span<const float> up);
+void add_cuda      (std::span<float> x, std::span<const float> y);
+void attention_cuda(std::span<float> xb, std::span<float> att, std::span<const float> q, std::span<const float> key, std::span<const float> value, int pos, int n_heads, int n_kv_heads, int seq_len);
+
+std::vector<float> & forward_cuda(const Model & model, RunState & state, int token, int pos);
+#endif // BLLAMA_CUDA

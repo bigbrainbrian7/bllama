@@ -8,24 +8,86 @@
 #include <cmath>
 #include <numbers>
 #include <algorithm>
+#include <cassert>
 #include <omp.h>
 
-RunState::RunState(const Config & c)
-    : x(static_cast<size_t>(c.dim)),
-      xb(static_cast<size_t>(c.dim)),
-      xb2(static_cast<size_t>(c.dim)),
-      hb(static_cast<size_t>(c.hidden_dim)),
-      hb2(static_cast<size_t>(c.hidden_dim)),
-      q(static_cast<size_t>(c.n_heads) * (c.dim / c.n_heads)),
-      k(static_cast<size_t>(c.n_kv_heads) * (c.dim / c.n_heads)),
-      v(static_cast<size_t>(c.n_kv_heads) * (c.dim / c.n_heads)),
-      att(static_cast<size_t>(c.n_heads) * c.seq_len),
-      logits(static_cast<size_t>(c.vocab_size)),
-      kv_cache(static_cast<size_t>(c.n_layers),
-               LayerCache{
-                   std::vector<float>(static_cast<size_t>(c.seq_len) * c.n_kv_heads * (c.dim / c.n_heads)),
-                   std::vector<float>(static_cast<size_t>(c.seq_len) * c.n_kv_heads * (c.dim / c.n_heads))})
-{}
+// zero-filled, like the std::vector buffers this replaced
+static float * device_alloc(device_type device, size_t n) {
+    if (device == DEVICE_TYPE_CPU) {
+        return new float[n]();
+    }
+#ifdef BLLAMA_CUDA
+    if (device == DEVICE_TYPE_CUDA) {
+        return device_alloc_cuda(n);
+    }
+#endif // BLLAMA_CUDA
+    fprintf(stderr, "device %d is not supported by this build\n", device);
+    std::exit(EXIT_FAILURE);
+}
+
+static void device_free(device_type device, float * ptr) {
+    if (device == DEVICE_TYPE_CPU) {
+        delete[] ptr;
+    }
+#ifdef BLLAMA_CUDA
+    if (device == DEVICE_TYPE_CUDA) {
+        device_free_cuda(ptr);
+    }
+#endif // BLLAMA_CUDA
+}
+
+// src is host memory, dst is memory from device_alloc(device)
+static void device_copy_from_host(device_type device, float * dst, const float * src, size_t n) {
+    if (device == DEVICE_TYPE_CPU) {
+        std::copy(src, src + n, dst);
+    }
+#ifdef BLLAMA_CUDA
+    if (device == DEVICE_TYPE_CUDA) {
+        device_copy_to_cuda(dst, src, n);
+    }
+#endif // BLLAMA_CUDA
+}
+
+RunState::RunState(const Config & c, device_type device) : device(device) {
+    const size_t dim        = c.dim;
+    const size_t hidden_dim = c.hidden_dim;
+    const size_t n_layers   = c.n_layers;
+    const size_t head_dim   = dim / c.n_heads;
+    const size_t q_dim      = c.n_heads * head_dim;
+    const size_t kv_dim     = c.n_kv_heads * head_dim;
+    const size_t att_size   = static_cast<size_t>(c.n_heads) * c.seq_len;
+    const size_t cache_size = static_cast<size_t>(c.seq_len) * kv_dim;
+    const size_t vocab_size = c.vocab_size;
+    const size_t logits_device_size = device == DEVICE_TYPE_CPU ? 0 : vocab_size;
+
+    size = 3 * dim + 2 * hidden_dim + q_dim + 2 * kv_dim + att_size + 2 * n_layers * cache_size + logits_device_size;
+    data = device_alloc(device, size);
+
+    float * ptr = data;
+    x   = {ptr, dim};        ptr += dim;
+    xb  = {ptr, dim};        ptr += dim;
+    xb2 = {ptr, dim};        ptr += dim;
+    hb  = {ptr, hidden_dim}; ptr += hidden_dim;
+    hb2 = {ptr, hidden_dim}; ptr += hidden_dim;
+    q   = {ptr, q_dim};      ptr += q_dim;
+    k   = {ptr, kv_dim};     ptr += kv_dim;
+    v   = {ptr, kv_dim};     ptr += kv_dim;
+    att = {ptr, att_size};   ptr += att_size;
+
+    kv_cache.resize(n_layers);
+    for (size_t l = 0; l < n_layers; l++) {
+        kv_cache[l].key   = {ptr, cache_size}; ptr += cache_size;
+        kv_cache[l].value = {ptr, cache_size}; ptr += cache_size;
+    }
+    logits_device = {ptr, logits_device_size}; ptr += logits_device_size;
+    assert(ptr == data + size);
+
+    logits.resize(vocab_size);
+}
+
+RunState::~RunState() {
+    device_free(device, data);
+}
 
 Block::Block(
     int layer_i,
@@ -117,7 +179,7 @@ static void memory_map_weights(Model & model, bool shared_weights) {
 }
 
 //will initially be string literal. later will select
-Model::Model(const char * checkpoint) {
+Model::Model(const char * checkpoint) : device(DEVICE_TYPE_CPU) {
     FILE * file = std::fopen(checkpoint, "rb");
     if (!file) {
         fprintf(stderr, "Couldn't open file %s\n", checkpoint);
@@ -153,7 +215,26 @@ Model::Model(const char * checkpoint) {
     memory_map_weights(*this, shared_weights);
 }
 
-void rmsnorm(std::vector<float> & o, const std::vector<float> & x, std::span<const float> weights) {
+Model::Model(const Model & host, device_type device) : device(device), config(host.config), fd(-1), size(host.size) {
+    assert(host.device == DEVICE_TYPE_CPU);
+    assert(size % sizeof(float) == 0);
+    const size_t n = size / sizeof(float);
+    data = device_alloc(device, n);
+    device_copy_from_host(device, data, host.data, n);
+    // memory_map_weights only does pointer math, so it works on device memory too
+    memory_map_weights(*this, host.wcls.data() == host.token_embedding_table.data());
+}
+
+Model::~Model() {
+    if (fd != -1) {
+        munmap(data, size);
+        close(fd);
+    } else {
+        device_free(device, data);
+    }
+}
+
+void rmsnorm(std::span<float> o, std::span<const float> x, std::span<const float> weights) {
     float rms = 0.0f;
     for (const auto & val: x) {
         rms += val * val;
@@ -184,7 +265,7 @@ void softmax(std::span<float> x) {
 }
 
 // o (d) = w (d, n) @ x (n)
-void matmul(std::vector<float> & o, const std::vector<float> & x, std::span<const float> w, int n, int d) {
+void matmul(std::span<float> o, std::span<const float> x, std::span<const float> w, int n, int d) {
     #pragma omp parallel for
     for (int i = 0; i < d; i++) {
         const float * row = w.data() + static_cast<size_t>(i) * n;
@@ -210,7 +291,7 @@ void matmul(std::vector<float> & o, const std::vector<float> & x, std::span<cons
     }
 }
 
-void rope(std::vector<float> & q, std::vector<float> & k, int pos, int head_dim) {
+void rope(std::span<float> q, std::span<float> k, int pos, int head_dim) {
     const int q_dim  = static_cast<int>(q.size());
     const int kv_dim = static_cast<int>(k.size());
     for (int i = 0; i < q_dim; i += 2) {
@@ -222,7 +303,7 @@ void rope(std::vector<float> & q, std::vector<float> & k, int pos, int head_dim)
         // under GQA k is shorter than q, so past kv_dim only q is rotated
         const int rotn = i < kv_dim ? 2 : 1;
         for (int t = 0; t < rotn; t++) {
-            std::vector<float> & vec = t == 0 ? q : k;
+            const std::span<float> vec = t == 0 ? q : k;
             const float v0 = vec[i];
             const float v1 = vec[i + 1];
             vec[i]     = v0 * fcr - v1 * fci;
@@ -231,21 +312,58 @@ void rope(std::vector<float> & q, std::vector<float> & k, int pos, int head_dim)
     }
 }
 
-void swiglu(std::vector<float> & gate, const std::vector<float> & up) {
+void swiglu(std::span<float> gate, std::span<const float> up) {
     for (size_t i = 0; i < gate.size(); i++) {
         const float silu = gate[i] / (1.0f + std::exp(-gate[i]));
         gate[i] = silu * up[i];
     }
 }
 
-std::vector<float> & forward(const Model & model, RunState & state, int token, int pos) {
+void attention(std::span<float> xb, std::span<float> att, std::span<const float> q, std::span<const float> key, std::span<const float> value, int pos, int n_heads, int n_kv_heads, int seq_len) {
+    const int head_dim = static_cast<int>(q.size()) / n_heads;
+    const int kv_dim   = n_kv_heads * head_dim;
+    // GQA: kv_mul consecutive query heads share one kv head
+    const int kv_mul   = n_heads / n_kv_heads;
+    const float inv_sqrt_head_dim = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    std::ranges::fill(xb, 0.0f);
+
+    // slower on stories15M (6 heads, one more fork-join per layer), kept for models with more heads or longer context
+    #pragma omp parallel for
+    for (int h = 0; h < n_heads; h++) {
+        const int q_i            = h * head_dim;
+        const int a_i            = h * seq_len;
+        const int kv_head_offset = (h / kv_mul) * head_dim;
+
+        for (int t = 0; t <= pos; t++) {
+            const size_t kv_i = static_cast<size_t>(t) * kv_dim + kv_head_offset;
+            float score = 0.0f;
+
+            for (int i = 0; i < head_dim; i++) {
+                score += q[q_i + i] * key[kv_i + i];
+            }
+
+            att[a_i + t] = score * inv_sqrt_head_dim;
+        }
+
+        softmax(att.subspan(static_cast<size_t>(a_i), static_cast<size_t>(pos) + 1));
+
+        for (int t = 0; t <= pos; t++) {
+            const size_t kv_i = static_cast<size_t>(t) * kv_dim + kv_head_offset;
+            const float a = att[a_i + t];
+
+            for (int i = 0; i < head_dim; i++) {
+                xb[q_i + i] += a * value[kv_i + i];
+            }
+        }
+    }
+}
+
+static std::vector<float> & forward_cpu(const Model & model, RunState & state, int token, int pos) {
     const Config & config = model.config;
     const int dim      = config.dim;
     const int head_dim = dim / config.n_heads;
     const int kv_dim   = config.n_kv_heads * head_dim;
-    // GQA: kv_mul consecutive query heads share one kv head
-    const int kv_mul   = config.n_heads / config.n_kv_heads;
-    const float inv_sqrt_head_dim = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
     auto content_row = model.token_embedding_table.subspan(static_cast<size_t>(token) * dim, dim);
     std::ranges::copy(content_row, state.x.begin());
@@ -264,37 +382,7 @@ std::vector<float> & forward(const Model & model, RunState & state, int token, i
         std::ranges::copy(state.k, cache.key.begin()   + cache_offset);
         std::ranges::copy(state.v, cache.value.begin() + cache_offset);
 
-        std::ranges::fill(state.xb, 0.0f);
-
-        // slower on stories15M (6 heads, one more fork-join per layer), kept for models with more heads or longer context
-        #pragma omp parallel for
-        for (int h = 0; h < config.n_heads; h++) {
-            const int q_i            = h * head_dim;
-            const int a_i            = h * config.seq_len;
-            const int kv_head_offset = (h / kv_mul) * head_dim;
-
-            for (int t = 0; t <= pos; t++) {
-                const size_t kv_i = static_cast<size_t>(t) * kv_dim + kv_head_offset;
-                float score = 0.0f;
-
-                for (int i = 0; i < head_dim; i++) {
-                    score += state.q[q_i + i] * cache.key[kv_i + i];
-                }
-
-                state.att[a_i + t] = score * inv_sqrt_head_dim;
-            }
-
-            softmax(std::span(state.att).subspan(static_cast<size_t>(a_i), static_cast<size_t>(pos) + 1));
-
-            for (int t = 0; t <= pos; t++) {
-                const size_t kv_i = static_cast<size_t>(t) * kv_dim + kv_head_offset;
-                const float a = state.att[a_i + t];
-
-                for (int i = 0; i < head_dim; i++) {
-                    state.xb[q_i + i] += a * cache.value[kv_i + i];
-                }
-            }
-        }
+        attention(state.xb, state.att, state.q, cache.key, cache.value, pos, config.n_heads, config.n_kv_heads, config.seq_len);
 
         matmul(state.xb2, state.xb, block._wo, dim, dim);
         for (int i = 0; i < dim; i++) {
@@ -316,4 +404,15 @@ std::vector<float> & forward(const Model & model, RunState & state, int token, i
     rmsnorm(state.x, state.x, model.rms_final_weight);
     matmul(state.logits, state.x, model.wcls, dim, config.vocab_size);
     return state.logits;
+}
+
+std::vector<float> & forward(const Model & model, RunState & state, int token, int pos) {
+    assert(model.device == state.device);
+#ifdef BLLAMA_CUDA
+    if (model.device == DEVICE_TYPE_CUDA) {
+        return forward_cuda(model, state, token, pos);
+    }
+#endif // BLLAMA_CUDA
+    assert(model.device == DEVICE_TYPE_CPU);
+    return forward_cpu(model, state, token, pos);
 }
