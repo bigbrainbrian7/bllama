@@ -38,11 +38,11 @@ void generate(const Model & model, RunState & state, const Tokenizer & tokenizer
     forward(model, state, prompt_tokens[0], 0);
     trace_pop();
 
+    // blocking forward, so the prefill time includes the GPU work
     const auto prefill_start = clock::now();
     trace_push("prefill");
-    std::vector<float> * logits = nullptr;
     for (int pos = 0; pos < n_prompt; pos++) {
-        logits = &forward(model, state, prompt_tokens[pos], pos);
+        forward(model, state, prompt_tokens[pos], pos);
     }
     trace_pop();
     const auto prefill_end = clock::now();
@@ -53,8 +53,9 @@ void generate(const Model & model, RunState & state, const Tokenizer & tokenizer
     // a \r status line would overwrite the story if both streams share the terminal
     const bool live = isatty(STDERR_FILENO) && !isatty(STDOUT_FILENO);
     while (true) {
+        // on CUDA the logits never leave the GPU, only the token comes back
         trace_push("sample");
-        const int next = sampler.sample(*logits);
+        const int next = sample_next(state, sampler);
         trace_pop();
 
         if (next == Tokenizer::bos_id || next == Tokenizer::eos_id) {
@@ -75,7 +76,7 @@ void generate(const Model & model, RunState & state, const Tokenizer & tokenizer
         if (pos >= steps) {
             break;
         }
-        logits = &forward(model, state, token, pos);
+        forward_queue(model, state, token, pos);
         pos++;
     }
     const auto gen_end = clock::now();

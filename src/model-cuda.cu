@@ -1,4 +1,6 @@
 #include "model.h"
+#include <cassert>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -230,16 +232,306 @@ void matmul_cuda(std::span<float> o, std::span<const float> x, std::span<const f
     CUDA_CHECK(cudaGetLastError());
 }
 
-// same steps as forward_cpu, every buffer stays on the GPU until the logits copy at the end
-std::vector<float> & forward_cuda(const Model & model, RunState & state, int token, int pos) {
+// NaN logits are read as -inf, so they are never picked and the sampled token always stays in [0, n)
+static __device__ float read_logit(const float * logits, int j) {
+    const float x = logits[j];
+    return isnan(x) ? -INFINITY : x;
+}
+
+// a beats b on a larger value, or on an equal value at a lower index, like Sampler::sample_argmax
+static __device__ bool argmax_better(float va, int ia, float vb, int ib) {
+    return va > vb || (va == vb && ia < ib);
+}
+
+// every thread of the block gets the best (value, index) pair of the block
+static __device__ void block_reduce_argmax(float & v, int & i) {
+    __shared__ float partial_v[32];
+    __shared__ int   partial_i[32];
+    __shared__ float result_v;
+    __shared__ int   result_i;
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+
+    for (int offset = warp_size / 2; offset > 0; offset /= 2) {
+        const float other_v = __shfl_down_sync(0xffffffff, v, offset);
+        const int   other_i = __shfl_down_sync(0xffffffff, i, offset);
+        if (argmax_better(other_v, other_i, v, i)) {
+            v = other_v;
+            i = other_i;
+        }
+    }
+    if (lane == 0) {
+        partial_v[warp] = v;
+        partial_i[warp] = i;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const int n_warps = blockDim.x / warp_size;
+        v = lane < n_warps ? partial_v[lane] : -INFINITY;
+        i = lane < n_warps ? partial_i[lane] : INT_MAX;
+        for (int offset = warp_size / 2; offset > 0; offset /= 2) {
+            const float other_v = __shfl_down_sync(0xffffffff, v, offset);
+            const int   other_i = __shfl_down_sync(0xffffffff, i, offset);
+            if (argmax_better(other_v, other_i, v, i)) {
+                v = other_v;
+                i = other_i;
+            }
+        }
+        if (lane == 0) {
+            result_v = v;
+            result_i = i;
+        }
+    }
+    __syncthreads();
+    v = result_v;
+    i = result_i;
+    // the shared arrays are reused by the next call
+    __syncthreads();
+}
+
+// exclusive prefix sum of v over the block in thread order, total gets the block sum
+static __device__ float block_scan_exclusive(float v, float & total) {
+    __shared__ float warp_sums[32];
+    __shared__ float block_total;
+    const int lane = threadIdx.x % warp_size;
+    const int warp = threadIdx.x / warp_size;
+
+    float inclusive = v;
+    for (int offset = 1; offset < warp_size; offset *= 2) {
+        const float other = __shfl_up_sync(0xffffffff, inclusive, offset);
+        if (lane >= offset) {
+            inclusive += other;
+        }
+    }
+    if (lane == warp_size - 1) {
+        warp_sums[warp] = inclusive;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const int n_warps = blockDim.x / warp_size;
+        float s = lane < n_warps ? warp_sums[lane] : 0.0f;
+        for (int offset = 1; offset < warp_size; offset *= 2) {
+            const float other = __shfl_up_sync(0xffffffff, s, offset);
+            if (lane >= offset) {
+                s += other;
+            }
+        }
+        if (lane < n_warps) {
+            warp_sums[lane] = s;
+        }
+        if (lane == n_warps - 1) {
+            block_total = s;
+        }
+    }
+    __syncthreads();
+    // shifted inclusive sum rather than inclusive - v, so a zero v gives exactly the same start as the next thread
+    float exclusive = __shfl_up_sync(0xffffffff, inclusive, 1);
+    if (lane == 0) {
+        exclusive = 0.0f;
+    }
+    const float before = (warp == 0 ? 0.0f : warp_sums[warp - 1]) + exclusive;
+    total = block_total;
+    // the shared arrays are reused by the next call
+    __syncthreads();
+    return before;
+}
+
+static constexpr int sample_block_size = 1024;
+
+// each block reduces one chunk of the logits to a partial result, the last block to finish combines them:
+// argmax for temperature 0, else softmax sampling, where each block's sum is rescaled to the global max
+static __global__ void sample_kernel(const float * logits, int n, float temperature, float r, float * partials, int * scratch) {
+    const int  chunk  = (n + gridDim.x - 1) / gridDim.x;
+    const int  begin  = min(static_cast<int>(blockIdx.x) * chunk, n);
+    const int  end    = min(begin + chunk, n);
+    const bool greedy = temperature == 0.0f;
+
+    if (greedy) {
+        float v = -INFINITY;
+        int   i = INT_MAX;
+        for (int j = begin + threadIdx.x; j < end; j += blockDim.x) {
+            const float x = read_logit(logits, j);
+            if (argmax_better(x, j, v, i)) {
+                v = x;
+                i = j;
+            }
+        }
+        block_reduce_argmax(v, i);
+        if (threadIdx.x == 0) {
+            partials[2 * blockIdx.x] = v;
+            scratch[2 + blockIdx.x]  = i;
+        }
+    } else {
+        float m = -INFINITY;
+        for (int j = begin + threadIdx.x; j < end; j += blockDim.x) {
+            m = fmaxf(m, read_logit(logits, j) / temperature);
+        }
+        m = block_reduce(m, true);
+        float s = 0.0f;
+        // an empty or all -inf chunk has no mass, exp(-inf - -inf) would be NaN
+        if (m != -INFINITY) {
+            for (int j = begin + threadIdx.x; j < end; j += blockDim.x) {
+                s += expf(read_logit(logits, j) / temperature - m);
+            }
+        }
+        s = block_reduce(s, false);
+        if (threadIdx.x == 0) {
+            partials[2 * blockIdx.x]     = m;
+            partials[2 * blockIdx.x + 1] = s;
+        }
+    }
+
+    // the fence makes this block's partials visible to other blocks before the count goes up
+    __shared__ bool is_last;
+    if (threadIdx.x == 0) {
+        __threadfence();
+        is_last = atomicAdd(&scratch[1], 1) == static_cast<int>(gridDim.x) - 1;
+    }
+    __syncthreads();
+    if (!is_last) {
+        return;
+    }
+
+    // written by other blocks, volatile reads skip a possibly stale L1
+    const volatile float * part     = partials;
+    const volatile int *   part_i   = scratch + 2;
+    const int              n_blocks = gridDim.x;
+
+    if (greedy) {
+        float v = -INFINITY;
+        int   i = INT_MAX;
+        for (int b = threadIdx.x; b < n_blocks; b += blockDim.x) {
+            if (argmax_better(part[2 * b], part_i[b], v, i)) {
+                v = part[2 * b];
+                i = part_i[b];
+            }
+        }
+        block_reduce_argmax(v, i);
+        if (threadIdx.x == 0) {
+            scratch[0] = i;
+            scratch[1] = 0;
+        }
+        return;
+    }
+
+    // pick the block whose share of the total holds r * total
+    __shared__ float global_max;
+    __shared__ float target;
+    __shared__ float pick_base;
+    __shared__ int   pick_block;
+    if (threadIdx.x == 0) {
+        float mx = -INFINITY;
+        for (int b = 0; b < n_blocks; b++) {
+            mx = fmaxf(mx, part[2 * b]);
+        }
+        float total = 0.0f;
+        for (int b = 0; b < n_blocks; b++) {
+            total += part[2 * b + 1] > 0.0f ? part[2 * b + 1] * expf(part[2 * b] - mx) : 0.0f;
+        }
+        global_max = mx;
+        target     = r * total;
+        // like the CPU, rounding can leave the target past the end, then the last index is picked
+        pick_block = -1;
+        float base = 0.0f;
+        for (int b = 0; b < n_blocks; b++) {
+            const float w = part[2 * b + 1] > 0.0f ? part[2 * b + 1] * expf(part[2 * b] - mx) : 0.0f;
+            if (target < base + w) {
+                pick_block = b;
+                break;
+            }
+            base += w;
+        }
+        pick_base = base;
+    }
+    __syncthreads();
+    if (pick_block < 0) {
+        if (threadIdx.x == 0) {
+            scratch[0] = n - 1;
+            scratch[1] = 0;
+        }
+        return;
+    }
+
+    // walk the picked chunk: each thread sums a contiguous slice, a block scan gives each slice its start;
+    // sums are relative to the chunk start, so they stay small and keep their precision
+    __shared__ float starts[sample_block_size];
+    __shared__ int   found;
+    const int   chunk_begin  = min(pick_block * chunk, n);
+    const int   chunk_end    = min(chunk_begin + chunk, n);
+    const int   per_thread   = (chunk_end - chunk_begin + blockDim.x - 1) / blockDim.x;
+    const int   slice_begin  = min(chunk_begin + static_cast<int>(threadIdx.x) * per_thread, chunk_end);
+    const int   slice_end    = min(slice_begin + per_thread, chunk_end);
+    const float target_local = target - pick_base;
+    float slice_sum = 0.0f;
+    for (int j = slice_begin; j < slice_end; j++) {
+        slice_sum += expf(read_logit(logits, j) / temperature - global_max);
+    }
+    float chunk_sum;
+    const float start = block_scan_exclusive(slice_sum, chunk_sum);
+
+    // a range ends at the next thread's stored start, not at a recomputed one, so the ranges leave no gap
+    starts[threadIdx.x] = start;
+    if (threadIdx.x == 0) {
+        found = INT_MAX;
+    }
+    __syncthreads();
+    const float range_end = threadIdx.x + 1 < blockDim.x ? starts[threadIdx.x + 1] : INFINITY;
+    if (target_local >= start && target_local < range_end) {
+        // if rounding leaves the walk short of the target, the last token with mass in this slice is its neighbor
+        int   pick = slice_end - 1;
+        float cdf  = start;
+        for (int j = slice_begin; j < slice_end; j++) {
+            const float p = expf(read_logit(logits, j) / temperature - global_max);
+            cdf += p;
+            if (target_local < cdf) {
+                pick = j;
+                break;
+            }
+            if (p > 0.0f) {
+                pick = j;
+            }
+        }
+        // rounding can make two ranges overlap, the lowest pick wins instead of a race
+        atomicMin(&found, pick);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        scratch[0] = found != INT_MAX ? found : chunk_end - 1;
+        scratch[1] = 0;
+    }
+}
+
+void sample_cuda(std::span<const float> logits, float temperature, float r, int n_blocks, std::span<float> partials, std::span<int> scratch) {
+    assert(n_blocks >= 1 && n_blocks <= sample_blocks_max);
+    assert(partials.size() >= 2 * static_cast<size_t>(n_blocks) && scratch.size() >= 2 + static_cast<size_t>(n_blocks));
+    sample_kernel<<<n_blocks, sample_block_size>>>(logits.data(), static_cast<int>(logits.size()), temperature, r, partials.data(), scratch.data());
+    CUDA_CHECK(cudaGetLastError());
+}
+
+// block count for sample_kernel
+static constexpr int sample_blocks = 8;
+
+int sample_next_cuda(RunState & state, float temperature, float r) {
+    trace_push("sample cuda");
+    sample_cuda(state.logits_device, temperature, r, sample_blocks, state.sample_partials, state.sample_scratch);
+    int token = 0;
+    // blocking copy, so it also waits for the forward pass and the sampling kernel
+    CUDA_CHECK(cudaMemcpy(&token, state.sample_scratch.data(), sizeof(int), cudaMemcpyDeviceToHost));
+    trace_pop();
+    return token;
+}
+
+// same steps as forward_cpu, the logits stay in state.logits_device
+void forward_queue_cuda(const Model & model, RunState & state, int token, int pos) {
     const Config & config = model.config;
     const int dim      = config.dim;
     const int head_dim = dim / config.n_heads;
     const int kv_dim   = config.n_kv_heads * head_dim;
 
-    trace_push("forward cuda");
     // the CPU only queues work here, the GPU runs it later
-    trace_push("launch kernels");
+    trace_push("forward cuda launch");
     device_copy_async_cuda(state.x.data(), model.token_embedding_table.data() + static_cast<size_t>(token) * dim, dim);
 
     for (const auto & block: model.blocks) {
@@ -274,11 +566,4 @@ std::vector<float> & forward_cuda(const Model & model, RunState & state, int tok
     rmsnorm_cuda(state.x, state.x, model.rms_final_weight);
     matmul_cuda(state.logits_device, state.x, model.wcls, dim, config.vocab_size);
     trace_pop();
-
-    // blocking copy, so it also waits for every kernel queued above
-    trace_push("wait for gpu + copy logits");
-    device_copy_from_cuda(state.logits.data(), state.logits_device.data(), state.logits.size());
-    trace_pop();
-    trace_pop();
-    return state.logits;
 }

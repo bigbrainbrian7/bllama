@@ -1,4 +1,5 @@
 #include "model.h"
+#include "sampler.h"
 #include <cstdlib>
 #include <cstdio>
 #include <iostream>
@@ -59,8 +60,10 @@ RunState::RunState(const Config & c, device_type device) : device(device) {
     const size_t cache_size = static_cast<size_t>(c.seq_len) * kv_dim;
     const size_t vocab_size = c.vocab_size;
     const size_t logits_device_size = device == DEVICE_TYPE_CPU ? 0 : vocab_size;
+    const size_t partials_size      = device == DEVICE_TYPE_CPU ? 0 : 2 * sample_blocks_max;
+    const size_t scratch_size       = device == DEVICE_TYPE_CPU ? 0 : 2 + sample_blocks_max;
 
-    size = 3 * dim + 2 * hidden_dim + q_dim + att_size + 2 * n_layers * cache_size + logits_device_size;
+    size = 3 * dim + 2 * hidden_dim + q_dim + att_size + 2 * n_layers * cache_size + logits_device_size + partials_size + scratch_size;
     data = device_alloc(device, size);
 
     float * ptr = data;
@@ -77,7 +80,11 @@ RunState::RunState(const Config & c, device_type device) : device(device) {
         kv_cache[l].key   = {ptr, cache_size}; ptr += cache_size;
         kv_cache[l].value = {ptr, cache_size}; ptr += cache_size;
     }
-    logits_device = {ptr, logits_device_size}; ptr += logits_device_size;
+    logits_device   = {ptr, logits_device_size}; ptr += logits_device_size;
+    sample_partials = {ptr, partials_size};      ptr += partials_size;
+    // ints share the float allocation, only kernels and byte copies ever touch them
+    static_assert(sizeof(int) == sizeof(float));
+    sample_scratch  = {reinterpret_cast<int *>(ptr), scratch_size}; ptr += scratch_size;
     assert(ptr == data + size);
 
     logits.resize(vocab_size);
@@ -416,9 +423,38 @@ std::vector<float> & forward(const Model & model, RunState & state, int token, i
     assert(model.device == state.device);
 #ifdef BLLAMA_CUDA
     if (model.device == DEVICE_TYPE_CUDA) {
-        return forward_cuda(model, state, token, pos);
+        forward_queue_cuda(model, state, token, pos);
+        // blocking copy, so it also waits for every kernel queued above
+        trace_push("wait for gpu + copy logits");
+        device_copy_from_cuda(state.logits.data(), state.logits_device.data(), state.logits.size());
+        trace_pop();
+        return state.logits;
     }
 #endif // BLLAMA_CUDA
     assert(model.device == DEVICE_TYPE_CPU);
     return forward_cpu(model, state, token, pos);
+}
+
+void forward_queue(const Model & model, RunState & state, int token, int pos) {
+    assert(model.device == state.device);
+#ifdef BLLAMA_CUDA
+    if (model.device == DEVICE_TYPE_CUDA) {
+        forward_queue_cuda(model, state, token, pos);
+        return;
+    }
+#endif // BLLAMA_CUDA
+    assert(model.device == DEVICE_TYPE_CPU);
+    forward_cpu(model, state, token, pos);
+}
+
+int sample_next(RunState & state, Sampler & sampler) {
+#ifdef BLLAMA_CUDA
+    if (state.device == DEVICE_TYPE_CUDA) {
+        // drawn on the CPU only when sampling, like Sampler::sample, so both paths use the same random stream
+        const float r = sampler.temperature == 0.0f ? 0.0f : sampler.draw();
+        return sample_next_cuda(state, sampler.temperature, r);
+    }
+#endif // BLLAMA_CUDA
+    assert(state.device == DEVICE_TYPE_CPU);
+    return sampler.sample(state.logits);
 }

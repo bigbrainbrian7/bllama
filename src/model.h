@@ -38,6 +38,9 @@ enum device_type {
     DEVICE_TYPE_CUDA = 1,
 };
 
+// upper bound for the block count of the GPU sampling kernel
+constexpr int sample_blocks_max = 64;
+
 struct LayerCache {
     std::span<float> key;   // (seq_len, kv_dim)
     std::span<float> value; // (seq_len, kv_dim)
@@ -55,9 +58,11 @@ struct RunState {
     std::span<float>        hb2;      // (hidden_dim) GLU up
     std::span<float>        q;        // (n_heads * head_dim)
     std::span<float>        att;      // (n_heads, seq_len)
-    std::vector<LayerCache> kv_cache;      // (n_layers)
-    std::span<float>        logits_device; // (vocab_size) empty on CPU, which writes logits directly
-    std::vector<float>      logits;        // (vocab_size)
+    std::vector<LayerCache> kv_cache;        // (n_layers)
+    std::span<float>        logits_device;   // (vocab_size) empty on CPU, which writes logits directly
+    std::span<float>        sample_partials; // (2 * sample_blocks_max) per-block max and sum, empty on CPU
+    std::span<int>          sample_scratch;  // (2 + sample_blocks_max) token, blocks done, per-block argmax index, empty on CPU
+    std::vector<float>      logits;          // (vocab_size)
 
     explicit RunState(const Config & c, device_type device = DEVICE_TYPE_CPU);
     ~RunState();
@@ -127,6 +132,14 @@ void attention(std::span<float> xb, std::span<float> att, std::span<const float>
 // dispatches on model.device, returns once logits are on the host
 std::vector<float> & forward(const Model & model, RunState & state, int token, int pos);
 
+// same as forward, but on CUDA the logits stay on the device and the call returns before the GPU is done
+void forward_queue(const Model & model, RunState & state, int token, int pos);
+
+struct Sampler;
+
+// next token from the logits of the last forward or forward_queue; on CUDA it samples on the GPU and waits for it
+int sample_next(RunState & state, Sampler & sampler);
+
 #ifdef BLLAMA_CUDA
 // defined in model-cuda.cu, all pointers and spans are device memory
 float * device_alloc_cuda(size_t n);
@@ -142,5 +155,13 @@ void swiglu_cuda   (std::span<float> gate, std::span<const float> up);
 void add_cuda      (std::span<float> x, std::span<const float> y);
 void attention_cuda(std::span<float> xb, std::span<float> att, std::span<const float> q, std::span<const float> key, std::span<const float> value, int pos, int n_heads, int n_kv_heads, int seq_len);
 
-std::vector<float> & forward_cuda(const Model & model, RunState & state, int token, int pos);
+// writes the sampled index of logits to scratch[0]: argmax for temperature 0, else the first index whose
+// running softmax(logits / temperature) sum passes r, like Sampler::sample; scratch[1] must start at 0
+void sample_cuda(std::span<const float> logits, float temperature, float r, int n_blocks, std::span<float> partials, std::span<int> scratch);
+
+// queues the forward pass, logits are left in state.logits_device
+void forward_queue_cuda(const Model & model, RunState & state, int token, int pos);
+
+// samples from state.logits_device with sample_cuda and copies the token back, so it waits for the GPU
+int sample_next_cuda(RunState & state, float temperature, float r);
 #endif // BLLAMA_CUDA

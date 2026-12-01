@@ -1,5 +1,6 @@
 #include "model.h"
 #include "tokenizer.h"
+#include "sampler.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -17,9 +18,10 @@ static double seconds(bench_clock::duration d) {
 
 static void print_usage(const char * argv0) {
     std::fprintf(stderr,
-        "usage: %s [-m model.bin] [-b backend] [-p n_prompt] [-n n_gen] [-r n_rep] [-i interval]\n"
+        "usage: %s [-m model.bin] [-b backend] [-s temperature] [-p n_prompt] [-n n_gen] [-r n_rep] [-i interval]\n"
         "  -m  model checkpoint (default ./models/stories15M.bin)\n"
         "  -b  cpu or cuda (default cpu)\n"
+        "  -s  also sample each generated token at this temperature, 0 is greedy (default: no sampling)\n"
         "  -p  number of prompt tokens (default 64)\n"
         "  -n  number of generated tokens (default 128)\n"
         "  -r  repetitions (default 5)\n"
@@ -44,6 +46,7 @@ static void mean_sd(const std::vector<double> & v, double & mean, double & sd) {
 int main(int argc, char ** argv) {
     const char * model_path = "./models/stories15M.bin";
     const char * backend    = "cpu";
+    float temperature = -1.0f; // below 0: no sampling, the same token is fed every step
     int n_prompt = 64;
     int n_gen    = 128;
     int n_rep    = 5;
@@ -55,6 +58,8 @@ int main(int argc, char ** argv) {
             model_path = argv[++i];
         } else if (std::strcmp(argv[i], "-b") == 0 && has_val) {
             backend = argv[++i];
+        } else if (std::strcmp(argv[i], "-s") == 0 && has_val) {
+            temperature = std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "-p") == 0 && has_val) {
             n_prompt = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "-n") == 0 && has_val) {
@@ -105,6 +110,8 @@ int main(int argc, char ** argv) {
         prompt[i] = dist(rng);
     }
     const int token_gen = n_prompt > 0 ? prompt.back() : Tokenizer::bos_id;
+    // fixed seed, so a sampled run is the same every time
+    Sampler sampler(c.vocab_size, temperature < 0.0f ? 0.0f : temperature, 1234);
 
     // untimed warmup: touch every weight so mmap page faults (and CUDA first-launch setup) stay out of the numbers
     trace_push("warmup");
@@ -125,16 +132,23 @@ int main(int argc, char ** argv) {
         trace_pop();
 
         trace_push("generate");
+        int token = token_gen;
         for (int i = 0; i < n_gen; i++) {
             const auto ts = bench_clock::now();
-            forward(model, state, token_gen, n_prompt + i);
+            if (temperature < 0.0f) {
+                forward(model, state, token, n_prompt + i);
+            } else {
+                // sample_next waits for the forward pass, so the time still covers all GPU work
+                forward_queue(model, state, token, n_prompt + i);
+                token = sample_next(state, sampler);
+            }
             t_gen[static_cast<size_t>(r) * n_gen + i] = seconds(bench_clock::now() - ts);
         }
         trace_pop();
     }
 
-    std::printf("model: %s  backend=%s  dim=%d n_layers=%d n_heads=%d seq_len=%d  reps=%d\n\n",
-        model_path, backend, c.dim, c.n_layers, c.n_heads, c.seq_len, n_rep);
+    std::printf("model: %s  backend=%s  sampling=%s  dim=%d n_layers=%d n_heads=%d seq_len=%d  reps=%d\n\n",
+        model_path, backend, temperature < 0.0f ? "off" : "on", c.dim, c.n_layers, c.n_heads, c.seq_len, n_rep);
     std::printf("%-8s %s\n", "test", "t/s (mean +- sd)");
 
     std::vector<double> tps(static_cast<size_t>(n_rep));

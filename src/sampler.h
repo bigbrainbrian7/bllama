@@ -13,6 +13,9 @@ struct Sampler {
 
     int sample_argmax(std::vector<float> & probs) const;
 
+    // next uniform number in [0, 1), the one random draw per sampled token
+    float draw();
+
     // temperature 0 is greedy, otherwise logits are overwritten with probabilities
     int sample(std::vector<float> & logits);
 };

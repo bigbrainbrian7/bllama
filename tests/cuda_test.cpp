@@ -1,10 +1,12 @@
 #include "model.h"
+#include "sampler.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <span>
 #include <unistd.h>
@@ -90,6 +92,9 @@ constexpr float tolerance_rope      = 2e-5f; // measured 1.2e-6
 constexpr float tolerance_swiglu    = 1e-6f; // measured 6.0e-8
 constexpr float tolerance_attention = 5e-5f; // measured 3.0e-6
 constexpr float tolerance_forward   = 3e-4f; // measured 2.7e-5, error grows over the layers
+// distance of r from the bucket edges between a GPU pick and the exact float64 pick,
+// measured 3.8e-7 worst over 3 seeds, T = 0.5, 1, 2 and 1, 8, 64 blocks with r swept around edges
+constexpr float tolerance_sample_edge = 4e-6f;
 
 void check_matmul(const char * test, const std::vector<float> & w, const std::vector<float> & x, int n, int d) {
     std::vector<float> expected(static_cast<size_t>(d));
@@ -444,6 +449,352 @@ void test_synthetic_model() {
     unlink(path);
 }
 
+// sampled token read back from scratch[0]
+int read_token(const DeviceVector & scratch) {
+    float bits = 0.0f;
+    device_copy_from_cuda(&bits, scratch.data, 1);
+    int token = 0;
+    std::memcpy(&token, &bits, sizeof(token));
+    return token;
+}
+
+// runs sample_cuda on logits with the given block count and returns the token
+int sample_on_gpu(const DeviceVector & logits, float temperature, float r, int n_blocks) {
+    // zero-filled, so the blocks-done counter starts at 0
+    const DeviceVector partials(std::vector<float>(2 * sample_blocks_max));
+    const DeviceVector scratch(std::vector<float>(2 + sample_blocks_max));
+    const std::span<int> scratch_ints(reinterpret_cast<int *>(scratch.data), scratch.size);
+    sample_cuda(logits.span(), temperature, r, n_blocks, partials.span(), scratch_ints);
+    return read_token(scratch);
+}
+
+// float64 cdf of softmax(logits / temperature), to tell a real mismatch from one at a bucket edge
+std::vector<double> softmax_cdf(const std::vector<float> & logits, float temperature) {
+    double max = -INFINITY;
+    for (const float l: logits) {
+        max = std::max(max, static_cast<double>(l) / temperature);
+    }
+    std::vector<double> cdf(logits.size());
+    double sum = 0.0;
+    for (size_t i = 0; i < logits.size(); i++) {
+        sum += std::exp(static_cast<double>(logits[i]) / temperature - max);
+        cdf[i] = sum;
+    }
+    for (double & c: cdf) {
+        c /= sum;
+    }
+    return cdf;
+}
+
+// the reference pick: first token whose float64 cdf passes r, the last one if rounding leaves r past the end
+int exact_pick(const std::vector<double> & cdf, float r) {
+    const size_t i = static_cast<size_t>(std::upper_bound(cdf.begin(), cdf.end(), static_cast<double>(r)) - cdf.begin());
+    return static_cast<int>(std::min(i, cdf.size() - 1));
+}
+
+// a pick may differ from the reference only when r sits within tolerance of every edge between them
+bool same_or_edge(int pick, int reference, float r, const std::vector<double> & cdf, float tolerance) {
+    if (pick == reference) {
+        return true;
+    }
+    const int lo = std::min(pick, reference);
+    const int hi = std::max(pick, reference);
+    for (int i = lo; i < hi; i++) {
+        if (std::fabs(cdf[static_cast<size_t>(i)] - r) > tolerance) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const int sample_block_counts[] = {1, 3, 8, 24, sample_blocks_max};
+
+void check_argmax(const char * name, const std::vector<float> & logits) {
+    const DeviceVector logits_dev(logits);
+    std::vector<float> copy = logits;
+    const int expected = Sampler(static_cast<int>(logits.size()), 0.0f, 0).sample_argmax(copy);
+    for (const int n_blocks: sample_block_counts) {
+        const int actual = sample_on_gpu(logits_dev, 0.0f, 0.0f, n_blocks);
+        if (actual != expected) {
+            std::fprintf(stderr, "sample argmax %s blocks %d: %d, expected %d\n", name, n_blocks, actual, expected);
+            failures++;
+        }
+    }
+}
+
+void test_sample_argmax() {
+    std::mt19937 rng(10);
+    std::vector<float> logits = random_vector(rng, 32000, -5.0f, 5.0f);
+    check_argmax("random", logits);
+
+    std::vector<float> first = logits;
+    first[0] = 10.0f;
+    check_argmax("max at 0", first);
+
+    std::vector<float> last = logits;
+    last.back() = 10.0f;
+    check_argmax("max at last", last);
+
+    // equal maxima in different chunks, the lower index must win like the CPU
+    std::vector<float> ties = logits;
+    ties[5]     = 10.0f;
+    ties[31000] = 10.0f;
+    check_argmax("ties", ties);
+
+    // neighbors, so the tie is settled inside one warp
+    std::vector<float> ties_warp = logits;
+    ties_warp[5] = 10.0f;
+    ties_warp[6] = 10.0f;
+    check_argmax("ties in a warp", ties_warp);
+
+    // 1024 apart, so one thread meets both in its strided loop when the block covers them
+    std::vector<float> ties_thread = logits;
+    ties_thread[5]    = 10.0f;
+    ties_thread[1029] = 10.0f;
+    check_argmax("ties in a thread", ties_thread);
+
+    std::vector<float> ties_three = logits;
+    ties_three[100]   = 10.0f;
+    ties_three[101]   = 10.0f;
+    ties_three[30000] = 10.0f;
+    check_argmax("three-way tie", ties_three);
+
+    std::vector<float> masked(32000, -INFINITY);
+    masked[20000] = -3.0f;
+    check_argmax("masked", masked);
+
+    // fewer logits than blocks, so most blocks get an empty chunk
+    check_argmax("n=5", {0.5f, -1.0f, 2.5f, 2.5f, 1.0f});
+}
+
+void check_sampling(const char * name, const std::vector<float> & logits, float temperature, int n_draws) {
+    const DeviceVector logits_dev(logits);
+    const std::vector<double> cdf = softmax_cdf(logits, temperature);
+    for (const int n_blocks: sample_block_counts) {
+        // same seed: cpu draws r inside sample(), draws gets the same r for the GPU and the reference
+        Sampler cpu(static_cast<int>(logits.size()), temperature, 77);
+        Sampler draws(static_cast<int>(logits.size()), temperature, 77);
+        int gpu_at_edge = 0;
+        int cpu_at_edge = 0;
+        for (int d = 0; d < n_draws; d++) {
+            std::vector<float> copy = logits;
+            const int   cpu_pick = cpu.sample(copy);
+            const float r        = draws.draw();
+            const int   expected = exact_pick(cdf, r);
+            const int   actual   = sample_on_gpu(logits_dev, temperature, r, n_blocks);
+            if (!same_or_edge(actual, expected, r, cdf, tolerance_sample_edge)) {
+                std::fprintf(stderr, "sample %s T=%g blocks %d draw %d: %d, exact %d (r=%.7f)\n", name, temperature, n_blocks, d, actual, expected, r);
+                failures++;
+                return;
+            }
+            gpu_at_edge += actual != expected;
+            // the CPU float32 cdf is less exact, so it only goes in the report
+            cpu_at_edge += cpu_pick != expected;
+        }
+        if (report) {
+            std::fprintf(stderr, "sample %-10s T=%-4g blocks %-3d %d draws, differ from exact: gpu %d, cpu %d\n", name, temperature, n_blocks, n_draws, gpu_at_edge, cpu_at_edge);
+        }
+    }
+}
+
+void test_sample_temperature() {
+    std::mt19937 rng(11);
+    const std::vector<float> logits = random_vector(rng, 32000, -5.0f, 5.0f);
+    const float temperatures[] = {0.5f, 1.0f, 2.0f};
+    for (const float t: temperatures) {
+        check_sampling("random", logits, t, 300);
+    }
+
+    // a few tokens hold all the mass, so most chunks and blocks have none
+    std::vector<float> masked(32000, -INFINITY);
+    masked[10]    = 1.0f;
+    masked[20000] = 2.0f;
+    masked[31999] = 0.5f;
+    check_sampling("masked", masked, 1.0f, 300);
+
+    // one token much likelier than the rest, like a confident model
+    std::vector<float> peaked = logits;
+    peaked[12345] = 30.0f;
+    check_sampling("peaked", peaked, 1.0f, 100);
+}
+
+// r just under 1 must stay in range, the CPU falls back to the last index when rounding leaves the cdf below r
+void test_sample_edges() {
+    std::mt19937 rng(12);
+    const std::vector<float> logits = random_vector(rng, 32000, -5.0f, 5.0f);
+    const DeviceVector logits_dev(logits);
+    const float r_values[] = {0.0f, std::nextafter(1.0f, 0.0f)};
+    for (const float r: r_values) {
+        for (const int n_blocks: sample_block_counts) {
+            const int token = sample_on_gpu(logits_dev, 1.0f, r, n_blocks);
+            const int edge  = r == 0.0f ? 0 : static_cast<int>(logits.size()) - 1;
+            // r = 0 lands in the first bucket, r near 1 in the last one
+            if (token != edge) {
+                std::fprintf(stderr, "sample edge r=%.8f blocks %d: %d, expected %d\n", r, n_blocks, token, edge);
+                failures++;
+            }
+        }
+    }
+}
+
+// with no mass at all the target is past every block, the pick falls back to the last index like the CPU
+void test_sample_no_mass() {
+    const int sizes[] = {1000, 32000};
+    for (const int n: sizes) {
+        const DeviceVector masked(std::vector<float>(static_cast<size_t>(n), -INFINITY));
+        std::vector<float> copy(static_cast<size_t>(n), -INFINITY);
+        const int expected = Sampler(n, 1.0f, 0).sample(copy);
+        for (const int n_blocks: sample_block_counts) {
+            const int actual = sample_on_gpu(masked, 1.0f, 0.5f, n_blocks);
+            if (actual != expected || actual != n - 1) {
+                std::fprintf(stderr, "sample no mass n=%d blocks %d: %d, expected %d (cpu %d)\n", n, n_blocks, actual, n - 1, expected);
+                failures++;
+            }
+        }
+    }
+}
+
+// r within 4 float steps of exact bucket edges, where rounding decides the pick: a far pick means the
+// thread ranges in sample_kernel left a gap; one pair of buffers is reused, so each call must reset the counter
+void test_sample_edge_sweep() {
+    std::mt19937 rng(13);
+    const std::vector<float>  logits = random_vector(rng, 32000, -5.0f, 5.0f);
+    const std::vector<double> cdf    = softmax_cdf(logits, 1.0f);
+    const DeviceVector logits_dev(logits);
+    const DeviceVector partials(std::vector<float>(2 * sample_blocks_max));
+    const DeviceVector scratch(std::vector<float>(2 + sample_blocks_max));
+    const std::span<int> scratch_ints(reinterpret_cast<int *>(scratch.data), scratch.size);
+    std::uniform_int_distribution<int> edge(0, static_cast<int>(logits.size()) - 2);
+
+    const int block_counts[] = {1, 8, sample_blocks_max};
+    for (const int n_blocks: block_counts) {
+        for (int e = 0; e < 500; e++) {
+            float r = static_cast<float>(cdf[static_cast<size_t>(edge(rng))]);
+            for (int step = 0; step < 4; step++) {
+                r = std::nextafter(r, 0.0f);
+            }
+            for (int step = 0; step < 9 && r < 1.0f; step++, r = std::nextafter(r, 2.0f)) {
+                sample_cuda(logits_dev.span(), 1.0f, r, n_blocks, partials.span(), scratch_ints);
+                const int actual = read_token(scratch);
+                const int exact  = exact_pick(cdf, r);
+                if (!same_or_edge(actual, exact, r, cdf, tolerance_sample_edge)) {
+                    std::fprintf(stderr, "sample edge sweep blocks %d: r=%.9f gives %d, exact %d\n", n_blocks, r, actual, exact);
+                    failures++;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// NaN logits are read as -inf: never picked, and the token stays in range even when every logit is NaN
+void test_sample_nan() {
+    constexpr int n   = 32000;
+    const float   nan = std::numeric_limits<float>::quiet_NaN();
+    std::mt19937 rng(14);
+    for (const int n_blocks: sample_block_counts) {
+        // all NaN: argmax ties among -inf go to the lowest index, sampling falls back to the last one like all -inf
+        const DeviceVector all_nan(std::vector<float>(n, nan));
+        const int greedy  = sample_on_gpu(all_nan, 0.0f, 0.0f, n_blocks);
+        const int sampled = sample_on_gpu(all_nan, 1.0f, 0.5f, n_blocks);
+        if (greedy != 0 || sampled != n - 1) {
+            std::fprintf(stderr, "sample nan blocks %d: all NaN gives %d (T=0) and %d (T=1), expected 0 and %d\n", n_blocks, greedy, sampled, n - 1);
+            failures++;
+        }
+
+        // NaN at index 0 and scattered elsewhere: argmax finds the real maximum, sampling matches the finite logits
+        std::vector<float> logits = random_vector(rng, n, -5.0f, 5.0f);
+        std::vector<float> finite = logits;
+        for (int i = 0; i < n; i += 97) {
+            logits[static_cast<size_t>(i)] = nan;
+            finite[static_cast<size_t>(i)] = -INFINITY;
+        }
+        const DeviceVector logits_dev(logits);
+        std::vector<float> copy = finite;
+        const int expected_greedy = Sampler(n, 0.0f, 0).sample_argmax(copy);
+        if (sample_on_gpu(logits_dev, 0.0f, 0.0f, n_blocks) != expected_greedy) {
+            std::fprintf(stderr, "sample nan blocks %d: argmax with NaN entries is not %d\n", n_blocks, expected_greedy);
+            failures++;
+        }
+        const std::vector<double> cdf = softmax_cdf(finite, 1.0f);
+        Sampler draws(n, 1.0f, 15);
+        for (int d = 0; d < 200; d++) {
+            const float r      = draws.draw();
+            const int   actual = sample_on_gpu(logits_dev, 1.0f, r, n_blocks);
+            if (actual < 0 || actual >= n || std::isnan(logits[static_cast<size_t>(actual)]) || !same_or_edge(actual, exact_pick(cdf, r), r, cdf, tolerance_sample_edge)) {
+                std::fprintf(stderr, "sample nan blocks %d: r=%.7f gives %d, exact %d\n", n_blocks, r, actual, exact_pick(cdf, r));
+                failures++;
+                break;
+            }
+        }
+    }
+}
+
+// greedy generation with GPU sampling follows the CPU, apart from near-ties
+void test_sample_next(const Model & host, const Model & cuda) {
+    RunState state_host(host.config);
+    RunState state_cuda(cuda.config, DEVICE_TYPE_CUDA);
+    Sampler sampler_host(host.config.vocab_size, 0.0f, 0);
+    Sampler sampler_cuda(cuda.config.vocab_size, 0.0f, 0);
+
+    int token = 1;
+    for (int pos = 0; pos < host.config.seq_len; pos++) {
+        forward_queue(host, state_host, token, pos);
+        forward_queue(cuda, state_cuda, token, pos);
+        const std::vector<float> logits = state_host.logits;
+        const int expected = sample_next(state_host, sampler_host);
+        const int actual   = sample_next(state_cuda, sampler_cuda);
+        const float gap = std::fabs(logits[static_cast<size_t>(expected)] - logits[static_cast<size_t>(actual)]) / std::max(1.0f, std::fabs(logits[static_cast<size_t>(expected)]));
+        if (actual != expected && !(gap <= tolerance_forward)) {
+            std::fprintf(stderr, "sample_next pos %d: %d, expected %d\n", pos, actual, expected);
+            failures++;
+            return;
+        }
+        token = actual;
+    }
+}
+
+// T = 1 through the production path, forward_queue + sample_next, with both backends fed the same tokens:
+// each GPU pick must match the exact pick for the r its sampler drew, and both samplers must draw in step
+void test_sample_next_temperature(const Model & host, const Model & cuda) {
+    const int      n = cuda.config.vocab_size;
+    const uint64_t seeds[] = {1, 2, 3};
+    for (const uint64_t seed: seeds) {
+        RunState state_host(host.config);
+        RunState state_cuda(cuda.config, DEVICE_TYPE_CUDA);
+        Sampler sampler_host(n, 1.0f, seed);
+        Sampler sampler_cuda(n, 1.0f, seed);
+        // a third sampler with the same seed replays the r values the other two draw
+        Sampler sampler_ref(n, 1.0f, seed);
+        std::vector<float> logits(static_cast<size_t>(n));
+
+        int token = 1;
+        for (int pos = 0; pos < cuda.config.seq_len; pos++) {
+            forward_queue(host, state_host, token, pos);
+            forward_queue(cuda, state_cuda, token, pos);
+            // the GPU samples its own logits, so the reference pick is built from those
+            device_copy_from_cuda(logits.data(), state_cuda.logits_device.data(), logits.size());
+            const std::vector<double> cdf = softmax_cdf(logits, 1.0f);
+
+            const float r      = sampler_ref.draw();
+            const int   actual = sample_next(state_cuda, sampler_cuda);
+            sample_next(state_host, sampler_host);
+            if (actual < 0 || actual >= n || !same_or_edge(actual, exact_pick(cdf, r), r, cdf, tolerance_sample_edge)) {
+                std::fprintf(stderr, "sample_next T=1 seed %d pos %d: %d, exact %d (r=%.7f)\n", static_cast<int>(seed), pos, actual, exact_pick(cdf, r), r);
+                failures++;
+                return;
+            }
+            token = actual;
+        }
+        // one draw per token on both paths, so the streams end in the same place
+        const float next_ref = sampler_ref.draw();
+        if (sampler_cuda.draw() != next_ref || sampler_host.draw() != next_ref) {
+            std::fprintf(stderr, "sample_next T=1 seed %d: samplers drew a different number of times\n", static_cast<int>(seed));
+            failures++;
+        }
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -463,6 +814,14 @@ int main(int argc, char ** argv) {
     test_forward(host, cuda);
     test_state_reuse(cuda);
     test_create_destroy(host);
+    test_sample_argmax();
+    test_sample_temperature();
+    test_sample_edges();
+    test_sample_no_mass();
+    test_sample_edge_sweep();
+    test_sample_nan();
+    test_sample_next(host, cuda);
+    test_sample_next_temperature(host, cuda);
 
     std::puts(failures == 0 ? "PASS" : "FAIL");
     return failures == 0 ? 0 : 1;

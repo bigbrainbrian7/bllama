@@ -17,6 +17,10 @@ int Sampler::sample_argmax(std::vector<float> & probs) const {
     return max_i;
 }
 
+float Sampler::draw() {
+    return std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+}
+
 int Sampler::sample(std::vector<float> & logits) {
     if (temperature == 0.0f) {
         return sample_argmax(logits);
@@ -27,7 +31,7 @@ int Sampler::sample(std::vector<float> & logits) {
     }
     softmax(logits);
 
-    const float r = std::uniform_real_distribution<float>(0.0f, 1.0f)(rng);
+    const float r = draw();
     float cdf = 0.0f;
     for (std::size_t i = 0; i < logits.size(); i++) {
         cdf += logits[i];
