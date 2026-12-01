@@ -246,15 +246,15 @@ std::vector<float> & forward_cuda(const Model & model, RunState & state, int tok
         LayerCache & cache = state.kv_cache[static_cast<size_t>(block._layer_i)];
         rmsnorm_cuda(state.xb, state.x, block._rms_attention_weights);
 
-        matmul_cuda(state.q, state.xb, block._wq, dim, dim);
-        matmul_cuda(state.k, state.xb, block._wk, dim, kv_dim);
-        matmul_cuda(state.v, state.xb, block._wv, dim, kv_dim);
+        const size_t           cache_offset = static_cast<size_t>(pos) * kv_dim;
+        const std::span<float> key_pos      = cache.key.subspan(cache_offset, static_cast<size_t>(kv_dim));
+        const std::span<float> value_pos    = cache.value.subspan(cache_offset, static_cast<size_t>(kv_dim));
 
-        rope_cuda(state.q, state.k, pos, head_dim);
+        matmul_cuda(state.q,   state.xb, block._wq, dim, dim);
+        matmul_cuda(key_pos,   state.xb, block._wk, dim, kv_dim);
+        matmul_cuda(value_pos, state.xb, block._wv, dim, kv_dim);
 
-        const size_t cache_offset = static_cast<size_t>(pos) * kv_dim;
-        device_copy_async_cuda(cache.key.data()   + cache_offset, state.k.data(), state.k.size());
-        device_copy_async_cuda(cache.value.data() + cache_offset, state.v.data(), state.v.size());
+        rope_cuda(state.q, key_pos, pos, head_dim);
 
         attention_cuda(state.xb, state.att, state.q, cache.key, cache.value, pos, config.n_heads, config.n_kv_heads, config.seq_len);
 

@@ -54,8 +54,6 @@ struct RunState {
     std::span<float>        hb;       // (hidden_dim) GLU gate
     std::span<float>        hb2;      // (hidden_dim) GLU up
     std::span<float>        q;        // (n_heads * head_dim)
-    std::span<float>        k;        // (n_kv_heads * head_dim)
-    std::span<float>        v;        // (n_kv_heads * head_dim)
     std::span<float>        att;      // (n_heads, seq_len)
     std::vector<LayerCache> kv_cache;      // (n_layers)
     std::span<float>        logits_device; // (vocab_size) empty on CPU, which writes logits directly

@@ -60,7 +60,7 @@ RunState::RunState(const Config & c, device_type device) : device(device) {
     const size_t vocab_size = c.vocab_size;
     const size_t logits_device_size = device == DEVICE_TYPE_CPU ? 0 : vocab_size;
 
-    size = 3 * dim + 2 * hidden_dim + q_dim + 2 * kv_dim + att_size + 2 * n_layers * cache_size + logits_device_size;
+    size = 3 * dim + 2 * hidden_dim + q_dim + att_size + 2 * n_layers * cache_size + logits_device_size;
     data = device_alloc(device, size);
 
     float * ptr = data;
@@ -70,8 +70,6 @@ RunState::RunState(const Config & c, device_type device) : device(device) {
     hb  = {ptr, hidden_dim}; ptr += hidden_dim;
     hb2 = {ptr, hidden_dim}; ptr += hidden_dim;
     q   = {ptr, q_dim};      ptr += q_dim;
-    k   = {ptr, kv_dim};     ptr += kv_dim;
-    v   = {ptr, kv_dim};     ptr += kv_dim;
     att = {ptr, att_size};   ptr += att_size;
 
     kv_cache.resize(n_layers);
@@ -374,15 +372,15 @@ static std::vector<float> & forward_cpu(const Model & model, RunState & state, i
         trace_push("attention");
         rmsnorm(state.xb, state.x, block._rms_attention_weights);
 
-        matmul(state.q, state.xb, block._wq, dim, dim);
-        matmul(state.k, state.xb, block._wk, dim, kv_dim);
-        matmul(state.v, state.xb, block._wv, dim, kv_dim);
+        const size_t           cache_offset = static_cast<size_t>(pos) * kv_dim;
+        const std::span<float> key_pos      = cache.key.subspan(cache_offset, static_cast<size_t>(kv_dim));
+        const std::span<float> value_pos    = cache.value.subspan(cache_offset, static_cast<size_t>(kv_dim));
 
-        rope(state.q, state.k, pos, head_dim);
+        matmul(state.q,   state.xb, block._wq, dim, dim);
+        matmul(key_pos,   state.xb, block._wk, dim, kv_dim);
+        matmul(value_pos, state.xb, block._wv, dim, kv_dim);
 
-        const auto cache_offset = static_cast<size_t>(pos) * kv_dim;
-        std::ranges::copy(state.k, cache.key.begin()   + cache_offset);
-        std::ranges::copy(state.v, cache.value.begin() + cache_offset);
+        rope(state.q, key_pos, pos, head_dim);
 
         attention(state.xb, state.att, state.q, cache.key, cache.value, pos, config.n_heads, config.n_kv_heads, config.seq_len);
 
