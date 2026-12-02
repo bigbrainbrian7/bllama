@@ -203,16 +203,9 @@ void attention_cuda(std::span<float> xb, std::span<float> att, std::span<const f
     CUDA_CHECK(cudaGetLastError());
 }
 
-// one warp per output row, lanes read consecutive j so the loads coalesce
-static __global__ void matmul_kernel(float * o, const float * x, const float * w, int n, int d) {
-    const int row  = blockIdx.x * (blockDim.x / warp_size) + threadIdx.x / warp_size;
-    const int lane = threadIdx.x % warp_size;
-    // the whole warp leaves together, so the shuffles below see all 32 lanes
-    if (row >= d) {
-        return;
-    }
-
-    const float * w_row = w + static_cast<size_t>(row) * n;
+// dot product of one weight row with x by a whole warp, lanes read consecutive j so the loads coalesce;
+// lane 0 gets the sum, shared by every matmul kernel so they all add in the same order
+static __device__ float matmul_row(const float * w_row, const float * x, int n, int lane) {
     float sum = 0.0f;
     for (int j = lane; j < n; j += warp_size) {
         sum += w_row[j] * x[j];
@@ -220,6 +213,62 @@ static __global__ void matmul_kernel(float * o, const float * x, const float * w
     for (int offset = warp_size / 2; offset > 0; offset /= 2) {
         sum += __shfl_down_sync(0xffffffff, sum, offset);
     }
+    return sum;
+}
+
+// one warp per output row
+static __global__ void matmul_kernel(float * o, const float * x, const float * w, int n, int d) {
+    const int row  = blockIdx.x * (blockDim.x / warp_size) + threadIdx.x / warp_size;
+    const int lane = threadIdx.x % warp_size;
+    // the whole warp leaves together, so the shuffles in matmul_row see all 32 lanes
+    if (row >= d) {
+        return;
+    }
+
+    const float sum = matmul_row(w + static_cast<size_t>(row) * n, x, n, lane);
+    if (lane == 0) {
+        o[row] = sum;
+    }
+}
+
+// one warp per output row, the row's sum is added into o instead of overwriting it; o is not an input, so no other
+// warp reads o[row] while it changes
+static __global__ void matmul_add_kernel(float * o, const float * x, const float * w, int n, int d) {
+    const int row  = blockIdx.x * (blockDim.x / warp_size) + threadIdx.x / warp_size;
+    const int lane = threadIdx.x % warp_size;
+    if (row >= d) {
+        return;
+    }
+
+    const float sum = matmul_row(w + static_cast<size_t>(row) * n, x, n, lane);
+    if (lane == 0) {
+        o[row] += sum;
+    }
+}
+
+// one warp per output row over q, then k, then v rows; a warp's row is in one matrix, so the choice is warp-uniform
+static __global__ void matmul_qkv_kernel(float * q, float * k, float * v, const float * x, const float * wq, const float * wk, const float * wv, int n, int q_dim, int kv_dim) {
+    int       row  = blockIdx.x * (blockDim.x / warp_size) + threadIdx.x / warp_size;
+    const int lane = threadIdx.x % warp_size;
+
+    float *       o = nullptr;
+    const float * w = nullptr;
+    if (row < q_dim) {
+        o = q;
+        w = wq;
+    } else if (row < q_dim + kv_dim) {
+        row -= q_dim;
+        o = k;
+        w = wk;
+    } else if (row < q_dim + 2 * kv_dim) {
+        row -= q_dim + kv_dim;
+        o = v;
+        w = wv;
+    } else {
+        return;
+    }
+
+    const float sum = matmul_row(w + static_cast<size_t>(row) * n, x, n, lane);
     if (lane == 0) {
         o[row] = sum;
     }
@@ -229,6 +278,21 @@ void matmul_cuda(std::span<float> o, std::span<const float> x, std::span<const f
     constexpr int rows_per_block = 8;
     const int n_blocks = (d + rows_per_block - 1) / rows_per_block;
     matmul_kernel<<<n_blocks, rows_per_block * warp_size>>>(o.data(), x.data(), w.data(), n, d);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void matmul_add_cuda(std::span<float> o, std::span<const float> x, std::span<const float> w, int n, int d) {
+    constexpr int rows_per_block = 8;
+    const int n_blocks = (d + rows_per_block - 1) / rows_per_block;
+    matmul_add_kernel<<<n_blocks, rows_per_block * warp_size>>>(o.data(), x.data(), w.data(), n, d);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void matmul_qkv_cuda(std::span<float> q, std::span<float> k, std::span<float> v, std::span<const float> x, std::span<const float> wq, std::span<const float> wk, std::span<const float> wv, int n, int q_dim, int kv_dim) {
+    constexpr int rows_per_block = 8;
+    const int rows     = q_dim + 2 * kv_dim;
+    const int n_blocks = (rows + rows_per_block - 1) / rows_per_block;
+    matmul_qkv_kernel<<<n_blocks, rows_per_block * warp_size>>>(q.data(), k.data(), v.data(), x.data(), wq.data(), wk.data(), wv.data(), n, q_dim, kv_dim);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -542,16 +606,13 @@ void forward_queue_cuda(const Model & model, RunState & state, int token, int po
         const std::span<float> key_pos      = cache.key.subspan(cache_offset, static_cast<size_t>(kv_dim));
         const std::span<float> value_pos    = cache.value.subspan(cache_offset, static_cast<size_t>(kv_dim));
 
-        matmul_cuda(state.q,   state.xb, block._wq, dim, dim);
-        matmul_cuda(key_pos,   state.xb, block._wk, dim, kv_dim);
-        matmul_cuda(value_pos, state.xb, block._wv, dim, kv_dim);
+        matmul_qkv_cuda(state.q, key_pos, value_pos, state.xb, block._wq, block._wk, block._wv, dim, dim, kv_dim);
 
         rope_cuda(state.q, key_pos, pos, head_dim);
 
         attention_cuda(state.xb, state.att, state.q, cache.key, cache.value, pos, config.n_heads, config.n_kv_heads, config.seq_len);
 
-        matmul_cuda(state.xb2, state.xb, block._wo, dim, dim);
-        add_cuda(state.x, state.xb2);
+        matmul_add_cuda(state.x, state.xb, block._wo, dim, dim);
 
         rmsnorm_cuda(state.xb, state.x, block._rms_ffn_weights);
         matmul_cuda(state.hb,  state.xb, block._w1, dim, config.hidden_dim);
@@ -559,8 +620,7 @@ void forward_queue_cuda(const Model & model, RunState & state, int token, int po
 
         swiglu_cuda(state.hb, state.hb2);
 
-        matmul_cuda(state.xb, state.hb, block._w2, config.hidden_dim, dim);
-        add_cuda(state.x, state.xb);
+        matmul_add_cuda(state.x, state.hb, block._w2, config.hidden_dim, dim);
     }
 
     rmsnorm_cuda(state.x, state.x, model.rms_final_weight);

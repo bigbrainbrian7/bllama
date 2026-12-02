@@ -122,6 +122,64 @@ void test_matmul() {
     }
 }
 
+// o += w @ x in one launch must equal matmul_cuda into a temporary followed by add_cuda, bit for bit
+void check_matmul_add(const char * name, int n, int d) {
+    std::mt19937 rng(17);
+    const std::vector<float> o_start = random_vector(rng, static_cast<size_t>(d));
+    const DeviceVector x(random_vector(rng, static_cast<size_t>(n)));
+    const DeviceVector w(random_vector(rng, static_cast<size_t>(d) * n));
+
+    // nonzero starting values, so a kernel that overwrites o instead of adding into it fails
+    const DeviceVector o_ref{o_start};
+    const DeviceVector tmp{std::vector<float>(static_cast<size_t>(d))};
+    matmul_cuda(tmp.span(), x.span(), w.span(), n, d);
+    add_cuda(o_ref.span(), tmp.span());
+
+    const DeviceVector o{o_start};
+    matmul_add_cuda(o.span(), x.span(), w.span(), n, d);
+
+    char test[64];
+    std::snprintf(test, sizeof(test), "matmul_add %s", name);
+    expect_equal(test, o.download(), o_ref.download());
+}
+
+void test_matmul_add() {
+    // the two residual projections of a layer: wo (dim to dim) and w2 (hidden_dim to dim)
+    check_matmul_add("wo 288x288", 288, 288);
+    check_matmul_add("w2 768x288", 768, 288);
+    // n off the warp size and d off the 8 rows per block, so partial warps and a partial block run
+    check_matmul_add("37x5", 37, 5);
+}
+
+// the fused q, k, v projection must equal three matmul_cuda calls bit for bit: same rows, same order of additions
+void test_matmul_qkv() {
+    constexpr int n      = 288;
+    constexpr int q_dim  = 288;
+    constexpr int kv_dim = 288;
+    std::mt19937 rng(16);
+    // separate random weights per matrix, so swapped weights or outputs cannot pass
+    const DeviceVector x (random_vector(rng, n));
+    const DeviceVector wq(random_vector(rng, static_cast<size_t>(q_dim)  * n));
+    const DeviceVector wk(random_vector(rng, static_cast<size_t>(kv_dim) * n));
+    const DeviceVector wv(random_vector(rng, static_cast<size_t>(kv_dim) * n));
+
+    const DeviceVector q_ref{std::vector<float>(q_dim)};
+    const DeviceVector k_ref{std::vector<float>(kv_dim)};
+    const DeviceVector v_ref{std::vector<float>(kv_dim)};
+    matmul_cuda(q_ref.span(), x.span(), wq.span(), n, q_dim);
+    matmul_cuda(k_ref.span(), x.span(), wk.span(), n, kv_dim);
+    matmul_cuda(v_ref.span(), x.span(), wv.span(), n, kv_dim);
+
+    const DeviceVector q{std::vector<float>(q_dim)};
+    const DeviceVector k{std::vector<float>(kv_dim)};
+    const DeviceVector v{std::vector<float>(kv_dim)};
+    matmul_qkv_cuda(q.span(), k.span(), v.span(), x.span(), wq.span(), wk.span(), wv.span(), n, q_dim, kv_dim);
+
+    expect_equal("matmul_qkv 288 q", q.download(), q_ref.download());
+    expect_equal("matmul_qkv 288 k", k.download(), k_ref.download());
+    expect_equal("matmul_qkv 288 v", v.download(), v_ref.download());
+}
+
 void test_rmsnorm() {
     std::mt19937 rng(1);
     // 4 is fewer elements than threads, 1000 is more, so each thread handles several
@@ -802,6 +860,8 @@ int main(int argc, char ** argv) {
     report = std::getenv("BLLAMA_TEST_REPORT") != nullptr;
 
     test_matmul();
+    test_matmul_qkv();
+    test_matmul_add();
     test_rmsnorm();
     test_rope();
     test_swiglu_add();

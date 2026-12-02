@@ -150,6 +150,15 @@ void    device_copy_from_cuda(float * dst, const float * src, size_t n);
 // same math as the CPU kernels; async on the default stream, a copy back to the host waits for them
 void rmsnorm_cuda  (std::span<float> o, std::span<const float> x, std::span<const float> weights);
 void matmul_cuda   (std::span<float> o, std::span<const float> x, std::span<const float> w, int n, int d);
+
+// o (d) += w (d, n) @ x (n) in one launch, for the residual add after a projection; bit-identical to matmul_cuda
+// into a temporary followed by add_cuda; each element of o is read and written once, x must not alias o
+void matmul_add_cuda(std::span<float> o, std::span<const float> x, std::span<const float> w, int n, int d);
+
+// q (q_dim) = wq (q_dim, n) @ x (n), k (kv_dim) = wk (kv_dim, n) @ x, v (kv_dim) = wv (kv_dim, n) @ x in one launch,
+// bit-identical to three matmul_cuda calls; k and v may be rows of the kv cache, nothing outside the three spans is
+// written, and x must not alias them
+void matmul_qkv_cuda(std::span<float> q, std::span<float> k, std::span<float> v, std::span<const float> x, std::span<const float> wq, std::span<const float> wk, std::span<const float> wv, int n, int q_dim, int kv_dim);
 void rope_cuda     (std::span<float> q, std::span<float> k, int pos, int head_dim);
 void swiglu_cuda   (std::span<float> gate, std::span<const float> up);
 void add_cuda      (std::span<float> x, std::span<const float> y);
