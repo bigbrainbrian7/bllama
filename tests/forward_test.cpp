@@ -74,7 +74,7 @@ bool check_generate(const Model & model, float temperature, int n_prompt, int n_
         for (int pos = 0; pos + 1 < n_prompt; pos++) {
             forward(model, state, prompt[pos], pos);
         }
-        generate_start(state, n_prompt - 1, prompt[n_prompt - 1]);
+        generate_start(model, state, sampler, n_prompt - 1, prompt[n_prompt - 1]);
         generate_queue(model, state, sampler, n_prompt - 1);
         for (int pos = n_prompt; pos < n_positions; pos++) {
             if (pos + 1 < n_positions) {

@@ -50,7 +50,7 @@ void generate(const Model & model, RunState & state, const Tokenizer & tokenizer
     const auto prefill_end = clock::now();
 
     // overlap scheduling: the GPU works on pos + 1 while the CPU prints the token of pos
-    generate_start(state, n_prefill, prompt_tokens.back());
+    generate_start(model, state, sampler, n_prefill, prompt_tokens.back());
     generate_queue(model, state, sampler, n_prefill);
 
     int token       = prompt_tokens.back();

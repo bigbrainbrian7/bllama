@@ -153,7 +153,7 @@ int main(int argc, char ** argv) {
         } else if (n_gen > 0) {
             // overlap scheduling like main: the forward pass of pos + 1 is queued before the token of pos is read,
             // so a token's time is the time between two results, which adds up to the wall time
-            generate_start(state, n_prompt, token_gen);
+            generate_start(model, state, sampler, n_prompt, token_gen);
             auto ts = bench_clock::now();
             generate_queue(model, state, sampler, n_prompt);
             for (int i = 0; i < n_gen; i++) {

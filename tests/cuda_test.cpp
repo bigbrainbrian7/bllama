@@ -1,6 +1,7 @@
 #include "model.h"
 #include "sampler.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -86,6 +87,38 @@ struct DeviceVector {
     }
 };
 
+// one int written into device memory that holds floats, by its bytes
+void write_int(float * dst, int value) {
+    float bits = 0.0f;
+    std::memcpy(&bits, &value, sizeof(bits));
+    device_copy_to_cuda(dst, &bits, 1);
+}
+
+// one int read from device memory that holds floats, by its bytes
+int read_int(const float * src) {
+    float bits = 0.0f;
+    device_copy_from_cuda(&bits, src, 1);
+    int value = 0;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+std::span<int> int_span(const DeviceVector & v) {
+    return {reinterpret_cast<int *>(v.data), v.size};
+}
+
+// one device int holding pos, for the kernels that read the position on the GPU
+struct DevicePos {
+    DeviceVector value{std::vector<float>(1)};
+
+    explicit DevicePos(int pos) {
+        write_int(value.data, pos);
+    }
+    const int * ptr() const {
+        return reinterpret_cast<const int *>(value.data);
+    }
+};
+
 // about 10-20x the max error measured with BLLAMA_TEST_REPORT=1 on an RTX 4060
 constexpr float tolerance_matmul    = 1e-4f; // measured 6.7e-6
 constexpr float tolerance_rmsnorm   = 5e-6f; // measured 2.3e-7
@@ -152,33 +185,54 @@ void test_matmul_add() {
     check_matmul_add("37x5", 37, 5);
 }
 
-// the fused q, k, v projection must equal three matmul_cuda calls bit for bit: same rows, same order of additions
-void test_matmul_qkv() {
-    constexpr int n      = 288;
-    constexpr int q_dim  = 288;
-    constexpr int kv_dim = 288;
+// the cache with row pos replaced by row
+std::vector<float> with_row(std::vector<float> cache, const std::vector<float> & row, int pos) {
+    std::copy(row.begin(), row.end(), cache.begin() + static_cast<std::ptrdiff_t>(pos) * static_cast<std::ptrdiff_t>(row.size()));
+    return cache;
+}
+
+// the fused q, k, v projection must equal three matmul_cuda calls bit for bit: same rows, same order of additions;
+// k and v land in row pos of the caches, the other rows keep their random values
+void check_matmul_qkv(const char * name, int n, int q_dim, int kv_dim) {
+    constexpr int seq_len = 8;
     std::mt19937 rng(16);
     // separate random weights per matrix, so swapped weights or outputs cannot pass
-    const DeviceVector x (random_vector(rng, n));
+    const DeviceVector x (random_vector(rng, static_cast<size_t>(n)));
     const DeviceVector wq(random_vector(rng, static_cast<size_t>(q_dim)  * n));
     const DeviceVector wk(random_vector(rng, static_cast<size_t>(kv_dim) * n));
     const DeviceVector wv(random_vector(rng, static_cast<size_t>(kv_dim) * n));
+    const std::vector<float> key   = random_vector(rng, static_cast<size_t>(seq_len) * kv_dim);
+    const std::vector<float> value = random_vector(rng, static_cast<size_t>(seq_len) * kv_dim);
 
-    const DeviceVector q_ref{std::vector<float>(q_dim)};
-    const DeviceVector k_ref{std::vector<float>(kv_dim)};
-    const DeviceVector v_ref{std::vector<float>(kv_dim)};
+    const DeviceVector q_ref{std::vector<float>(static_cast<size_t>(q_dim))};
+    const DeviceVector k_ref{std::vector<float>(static_cast<size_t>(kv_dim))};
+    const DeviceVector v_ref{std::vector<float>(static_cast<size_t>(kv_dim))};
     matmul_cuda(q_ref.span(), x.span(), wq.span(), n, q_dim);
     matmul_cuda(k_ref.span(), x.span(), wk.span(), n, kv_dim);
     matmul_cuda(v_ref.span(), x.span(), wv.span(), n, kv_dim);
 
-    const DeviceVector q{std::vector<float>(q_dim)};
-    const DeviceVector k{std::vector<float>(kv_dim)};
-    const DeviceVector v{std::vector<float>(kv_dim)};
-    matmul_qkv_cuda(q.span(), k.span(), v.span(), x.span(), wq.span(), wk.span(), wv.span(), n, q_dim, kv_dim);
+    const int positions[] = {0, 3, seq_len - 1};
+    for (const int pos: positions) {
+        const DeviceVector q{std::vector<float>(static_cast<size_t>(q_dim))};
+        const DeviceVector key_dev{key};
+        const DeviceVector value_dev{value};
+        const DevicePos    pos_dev(pos);
+        matmul_qkv_cuda(q.span(), key_dev.span(), value_dev.span(), x.span(), wq.span(), wk.span(), wv.span(), pos_dev.ptr(), n, q_dim, kv_dim);
 
-    expect_equal("matmul_qkv 288 q", q.download(), q_ref.download());
-    expect_equal("matmul_qkv 288 k", k.download(), k_ref.download());
-    expect_equal("matmul_qkv 288 v", v.download(), v_ref.download());
+        char test[64];
+        std::snprintf(test, sizeof(test), "matmul_qkv %s pos %d q", name, pos);
+        expect_equal(test, q.download(), q_ref.download());
+        std::snprintf(test, sizeof(test), "matmul_qkv %s pos %d key", name, pos);
+        expect_equal(test, key_dev.download(), with_row(key, k_ref.download(), pos));
+        std::snprintf(test, sizeof(test), "matmul_qkv %s pos %d value", name, pos);
+        expect_equal(test, value_dev.download(), with_row(value, v_ref.download(), pos));
+    }
+}
+
+void test_matmul_qkv() {
+    check_matmul_qkv("288", 288, 288, 288);
+    // GQA, kv_dim below q_dim, and n off the warp size
+    check_matmul_qkv("gqa", 40, 32, 16);
 }
 
 void test_rmsnorm() {
@@ -213,20 +267,25 @@ void test_rmsnorm() {
 void test_rope() {
     std::mt19937 rng(2);
     // {q_dim, kv_dim, head_dim, pos}: GQA (k shorter than q), the model shape, and q_dim 1280 so 640 pairs need 3 blocks
-    const int cases[][4] = {{8, 4, 4, 1}, {288, 288, 48, 37}, {288, 288, 48, 255}, {1280, 256, 64, 200}};
+    const int cases[][4] = {{8, 4, 4, 1}, {8, 4, 4, 0}, {288, 288, 48, 37}, {288, 288, 48, 255}, {1280, 256, 64, 200}};
     for (const auto & cs: cases) {
+        const int kv_dim = cs[1];
+        const int pos    = cs[3];
+        // a cache of pos + 2 rows, so rows before and after pos must stay as they are
+        const std::vector<float> key = random_vector(rng, static_cast<size_t>(pos + 2) * kv_dim);
         std::vector<float> q = random_vector(rng, static_cast<size_t>(cs[0]));
-        std::vector<float> k = random_vector(rng, static_cast<size_t>(cs[1]));
+        std::vector<float> k(key.begin() + static_cast<std::ptrdiff_t>(pos) * kv_dim, key.begin() + static_cast<std::ptrdiff_t>(pos + 1) * kv_dim);
         const DeviceVector q_dev(q);
-        const DeviceVector k_dev(k);
-        rope(q, k, cs[3], cs[2]);
-        rope_cuda(q_dev.span(), k_dev.span(), cs[3], cs[2]);
+        const DeviceVector key_dev(key);
+        const DevicePos    pos_dev(pos);
+        rope(q, k, pos, cs[2]);
+        rope_cuda(q_dev.span(), key_dev.span(), pos_dev.ptr(), cs[2], kv_dim);
 
         char test[64];
-        std::snprintf(test, sizeof(test), "rope q q_dim=%d pos=%d", cs[0], cs[3]);
+        std::snprintf(test, sizeof(test), "rope q q_dim=%d pos=%d", cs[0], pos);
         expect_close(test, q_dev.download(), q, tolerance_rope);
-        std::snprintf(test, sizeof(test), "rope k q_dim=%d pos=%d", cs[0], cs[3]);
-        expect_close(test, k_dev.download(), k, tolerance_rope);
+        std::snprintf(test, sizeof(test), "rope key q_dim=%d pos=%d", cs[0], pos);
+        expect_close(test, key_dev.download(), with_row(key, k, pos), tolerance_rope);
     }
 }
 
@@ -283,7 +342,8 @@ void check_attention(const AttentionCase & ac) {
 
         const DeviceVector xb_dev(std::vector<float>(xb.size()));
         const DeviceVector att_dev(std::vector<float>(att.size()));
-        attention_cuda(xb_dev.span(), att_dev.span(), q_dev.span(), key_dev.span(), value_dev.span(), pos, ac.n_heads, ac.n_kv_heads, ac.seq_len);
+        const DevicePos    pos_dev(pos);
+        attention_cuda(xb_dev.span(), att_dev.span(), q_dev.span(), key_dev.span(), value_dev.span(), pos_dev.ptr(), ac.n_heads, ac.n_kv_heads, ac.seq_len);
 
         // only xb is compared, the GPU leaves att unnormalized
         char test[96];
@@ -854,31 +914,30 @@ void test_sample_next_temperature(const Model & host, const Model & cuda) {
     }
 }
 
-// one int written into device memory that holds floats, by its bytes
-void write_int(float * dst, int value) {
-    float bits = 0.0f;
-    std::memcpy(&bits, &value, sizeof(bits));
-    device_copy_to_cuda(dst, &bits, 1);
-}
 
-// the embedding row of a token id stored on the GPU, bit for bit, including the first and last row
+// the embedding row of the token in ring slot pos % token_ring_size, bit for bit: both slots, first and last row
 void test_embed() {
-    constexpr int vocab = 1000;
-    constexpr int dim   = 288;
+    constexpr int vocab    = 1000;
+    constexpr int dim      = 288;
+    constexpr int sentinel = 2;
     std::mt19937 rng(18);
     const std::vector<float> table = random_vector(rng, static_cast<size_t>(vocab) * dim);
     const DeviceVector table_dev(table);
-    const DeviceVector token_dev{std::vector<float>(1)};
+    const DeviceVector ring{std::vector<float>(token_ring_size)};
 
     const int tokens[] = {0, 1, 500, vocab - 1};
-    for (const int token: tokens) {
-        write_int(token_dev.data, token);
+    for (int pos = 0; pos < 4; pos++) {
+        const int token = tokens[pos];
+        // the other slot holds a different token, so reading the wrong slot fails
+        write_int(ring.data + pos % token_ring_size,       token);
+        write_int(ring.data + (pos + 1) % token_ring_size, sentinel);
         const DeviceVector x{std::vector<float>(dim)};
-        embed_cuda(x.span(), table_dev.span(), reinterpret_cast<const int *>(token_dev.data), dim);
+        const DevicePos    pos_dev(pos);
+        embed_cuda(x.span(), table_dev.span(), int_span(ring).data(), pos_dev.ptr(), dim);
 
         const std::vector<float> expected(table.begin() + static_cast<std::ptrdiff_t>(token) * dim, table.begin() + static_cast<std::ptrdiff_t>(token + 1) * dim);
         char test[64];
-        std::snprintf(test, sizeof(test), "embed token %d", token);
+        std::snprintf(test, sizeof(test), "embed pos %d token %d", pos, token);
         expect_equal(test, x.download(), expected);
     }
 }
@@ -954,7 +1013,7 @@ void check_generate(const char * name, const Model & cuda, float temperature, in
         for (int pos = 0; pos + 1 < n_prompt; pos++) {
             forward(cuda, state, prompt[static_cast<size_t>(pos)], pos);
         }
-        generate_start(state, n_prompt - 1, prompt.back());
+        generate_start(cuda, state, sampler, n_prompt - 1, prompt.back());
         generate_queue(cuda, state, sampler, n_prompt - 1);
         for (int pos = n_prompt; pos < c.seq_len; pos++) {
             if (pos + 1 < c.seq_len) {
@@ -978,6 +1037,300 @@ void test_generate(const Model &, const Model & cuda) {
     check_generate("greedy prefill 9",  cuda, 0.0f, 9);
     check_generate("T=1 no prefill",    cuda, 1.0f, 1);
     check_generate("T=1 prefill 9",     cuda, 1.0f, 9);
+}
+
+
+// sample_pos_cuda picks like sample_cuda with r = draws[pos], writes only the next ring slot and advances pos by one;
+// scratch and partials are reused across calls, so a blocks-done counter that is not reset shows
+void test_sample_pos() {
+    constexpr int n         = 301;
+    constexpr int n_draws   = 10;
+    constexpr int sentinel  = -7;
+    std::mt19937 rng(34);
+    const DeviceVector logits(random_vector(rng, n, -5.0f, 5.0f));
+    const std::vector<float> draws = random_vector(rng, n_draws, 0.0f, 1.0f);
+    const DeviceVector draws_dev(draws);
+    const DeviceVector partials{std::vector<float>(2 * sample_blocks_max)};
+    const DeviceVector scratch{std::vector<float>(2 + sample_blocks_max)};
+    const DeviceVector ring{std::vector<float>(token_ring_size)};
+    const DeviceVector pos_dev{std::vector<float>(1)};
+
+    const float temperatures[] = {0.0f, 1.0f};
+    const int   block_counts[] = {1, 8, sample_blocks_max};
+    for (const float temperature: temperatures) {
+        for (const int n_blocks: block_counts) {
+            for (int pos = 0; pos < n_draws; pos++) {
+                const int slot_out   = (pos + 1) % token_ring_size;
+                const int slot_other = pos % token_ring_size;
+                write_int(ring.data,     sentinel);
+                write_int(ring.data + 1, sentinel);
+                write_int(pos_dev.data, pos);
+                sample_pos_cuda(logits.span(), temperature, draws_dev.span(), int_span(pos_dev).data(), n_blocks, partials.span(), int_span(scratch), int_span(ring));
+
+                const int expected = sample_on_gpu(logits, temperature, temperature == 0.0f ? 0.0f : draws[static_cast<size_t>(pos)], n_blocks);
+                const int actual   = read_int(ring.data + slot_out);
+                const int other    = read_int(ring.data + slot_other);
+                const int pos_next = read_int(pos_dev.data);
+                if (actual != expected || other != sentinel || pos_next != pos + 1) {
+                    std::fprintf(stderr, "sample_pos T=%g blocks %d pos %d: token %d (expected %d), other slot %d (expected %d), pos after %d (expected %d)\n", temperature, n_blocks, pos, actual, expected, other, sentinel, pos_next, pos + 1);
+                    failures++;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// the tokens of one sequence: prompt, then n_positions - n_prompt generated tokens
+std::vector<int> make_prompt(const Config & c, int n_prompt) {
+    std::mt19937 rng(21);
+    std::uniform_int_distribution<int> dist(0, c.vocab_size - 1);
+    std::vector<int> prompt = {1};
+    while (static_cast<int>(prompt.size()) < n_prompt) {
+        prompt.push_back(dist(rng));
+    }
+    return prompt;
+}
+
+// blocking prefill, then forward_queue + sample_next one token at a time on state, which may be used
+std::vector<int> generate_blocking(const Model & cuda, RunState & state, const std::vector<int> & prompt, float temperature, int n_positions) {
+    Sampler sampler(cuda.config.vocab_size, temperature, 22);
+    const int n_prompt = static_cast<int>(prompt.size());
+    for (int pos = 0; pos + 1 < n_prompt; pos++) {
+        forward(cuda, state, prompt[static_cast<size_t>(pos)], pos);
+    }
+    std::vector<int> tokens;
+    int token = prompt.back();
+    for (int pos = n_prompt - 1; pos + 1 < n_positions; pos++) {
+        forward_queue(cuda, state, token, pos);
+        token = sample_next(state, sampler);
+        tokens.push_back(token);
+    }
+    return tokens;
+}
+
+// reference: generate_blocking on a fresh state
+std::vector<int> generate_reference(const Model & cuda, const std::vector<int> & prompt, float temperature, int n_positions) {
+    RunState state(cuda.config, DEVICE_TYPE_CUDA);
+    return generate_blocking(cuda, state, prompt, temperature, n_positions);
+}
+
+// the same sequence through token_graph_start_cuda + token_graph_queue_cuda + token_result_cuda on state, which may be used;
+// returns false and counts a failure when pos_device does not end one past the last queued pos
+bool generate_graph(const Model & cuda, RunState & state, const std::vector<int> & prompt, float temperature, int n_positions, std::vector<int> & tokens) {
+    const Config & c = cuda.config;
+    Sampler sampler(c.vocab_size, temperature, 22);
+    const int n_prompt = static_cast<int>(prompt.size());
+    for (int pos = 0; pos + 1 < n_prompt; pos++) {
+        forward(cuda, state, prompt[static_cast<size_t>(pos)], pos);
+    }
+    // r for each pos in the order the reference draws them, none at temperature 0
+    std::vector<float> draws(static_cast<size_t>(c.seq_len), 0.0f);
+    if (temperature != 0.0f) {
+        for (int pos = n_prompt - 1; pos < c.seq_len; pos++) {
+            draws[static_cast<size_t>(pos)] = sampler.draw();
+        }
+    }
+
+    tokens.clear();
+    token_graph_start_cuda(cuda, state, temperature, draws, n_prompt - 1, prompt.back());
+    token_graph_queue_cuda(state, n_prompt % token_ring_size);
+    for (int pos = n_prompt; pos < n_positions; pos++) {
+        if (pos + 1 < n_positions) {
+            token_graph_queue_cuda(state, (pos + 1) % token_ring_size);
+        }
+        tokens.push_back(token_result_cuda(state, pos % token_ring_size));
+    }
+
+    const int pos_end = read_int(reinterpret_cast<const float *>(state.pos_device.data()));
+    if (pos_end != n_positions - 1) {
+        std::fprintf(stderr, "token graph: pos_device ends at %d, expected %d\n", pos_end, n_positions - 1);
+        failures++;
+        return false;
+    }
+    return true;
+}
+
+bool expect_tokens(const char * test, int n_prompt, const std::vector<int> & actual, const std::vector<int> & expected) {
+    for (size_t i = 0; i < expected.size(); i++) {
+        if (i >= actual.size() || actual[i] != expected[i]) {
+            std::fprintf(stderr, "%s pos %d: %d, expected %d\n", test, n_prompt + static_cast<int>(i), i < actual.size() ? actual[i] : -1, expected[i]);
+            failures++;
+            return false;
+        }
+    }
+    return true;
+}
+
+// graph replays must give exactly the tokens of the one-at-a-time loop: same kernels, same order, same r
+void check_token_graph(const char * name, const Model & cuda, float temperature, int n_prompt, int n_positions) {
+    const std::vector<int> prompt   = make_prompt(cuda.config, n_prompt);
+    const std::vector<int> expected = generate_reference(cuda, prompt, temperature, n_positions);
+    RunState state(cuda.config, DEVICE_TYPE_CUDA);
+    std::vector<int> actual;
+    if (generate_graph(cuda, state, prompt, temperature, n_positions, actual)) {
+        expect_tokens(name, n_prompt, actual, expected);
+    }
+}
+
+// the token graph on a tiny GQA model written to /tmp, fast enough for the unit tier
+void test_token_graph_synthetic() {
+    const Config c = {40, 100, 2, 4, 2, 301, 64};
+    char path[] = "/tmp/bllama_cuda_test_XXXXXX";
+    const int fd = mkstemp(path);
+    if (fd == -1) {
+        std::fprintf(stderr, "token graph synthetic: mkstemp failed\n");
+        failures++;
+        return;
+    }
+    close(fd);
+    write_checkpoint(path, c);
+    {
+        const Model host(path);
+        const Model cuda(host, DEVICE_TYPE_CUDA);
+        check_token_graph("token graph synthetic greedy",   cuda, 0.0f, 1, c.seq_len);
+        check_token_graph("token graph synthetic T=1",      cuda, 1.0f, 5, c.seq_len);
+        check_token_graph("token graph synthetic short",    cuda, 1.0f, 3, 6);
+    }
+    unlink(path);
+}
+
+void test_token_graph(const Model &, const Model & cuda) {
+    const int seq_len = cuda.config.seq_len;
+    check_token_graph("token graph greedy no prefill", cuda, 0.0f, 1, seq_len);
+    check_token_graph("token graph greedy prefill 9",  cuda, 0.0f, 9, seq_len);
+    check_token_graph("token graph T=1 no prefill",    cuda, 1.0f, 1, seq_len);
+    check_token_graph("token graph T=1 prefill 9",     cuda, 1.0f, 9, seq_len);
+}
+
+// one state goes through T = 0, T = 1, T = 0 and then a second model; each run must match a fresh reference,
+// so a graph kept from the last capture (old temperature or old weights) fails
+void test_token_graph_recapture(const Model & host, const Model & cuda) {
+    constexpr int n_positions = 40;
+    RunState state(cuda.config, DEVICE_TYPE_CUDA);
+    std::vector<int> actual;
+
+    const float temperatures[] = {0.0f, 1.0f, 0.0f};
+    for (const float temperature: temperatures) {
+        const std::vector<int> prompt = make_prompt(cuda.config, 5);
+        char test[64];
+        std::snprintf(test, sizeof(test), "token graph recapture T=%g", temperature);
+        if (!generate_graph(cuda, state, prompt, temperature, n_positions, actual) || !expect_tokens(test, 5, actual, generate_reference(cuda, prompt, temperature, n_positions))) {
+            return;
+        }
+    }
+
+    // same weights with the final norm negated, so the logits flip and greedy picks change
+    const Model other(host, DEVICE_TYPE_CUDA);
+    const size_t dim    = static_cast<size_t>(other.config.dim);
+    float *      weight = other.data + (other.rms_final_weight.data() - other.data);
+    std::vector<float> w(dim);
+    device_copy_from_cuda(w.data(), weight, dim);
+    for (float & v: w) {
+        v = -v;
+    }
+    device_copy_to_cuda(weight, w.data(), dim);
+
+    const std::vector<int> prompt         = make_prompt(cuda.config, 5);
+    const std::vector<int> expected_cuda  = generate_reference(cuda, prompt, 0.0f, n_positions);
+    const std::vector<int> expected_other = generate_reference(other, prompt, 0.0f, n_positions);
+    if (expected_other == expected_cuda) {
+        std::fprintf(stderr, "token graph recapture: the second model gives the same tokens, the test cannot see a stale graph\n");
+        failures++;
+        return;
+    }
+    if (generate_graph(other, state, prompt, 0.0f, n_positions, actual)) {
+        expect_tokens("token graph recapture model", 5, actual, expected_other);
+    }
+}
+
+// tokens of one generate_* run and the median CPU time of a generate_queue call and between two tokens
+struct OverlapRun {
+    std::vector<int> tokens;
+    double           queue_us;
+    double           token_us;
+};
+
+double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v.empty() ? 0.0 : v[v.size() / 2];
+}
+
+// main's loop on state, which may be used: queue pos before reading the token of pos; stops after reading the token of
+// stop_pos with the replay of stop_pos still queued and never read, like an EOS
+OverlapRun generate_overlapped(const Model & cuda, RunState & state, const std::vector<int> & prompt, float temperature, int stop_pos) {
+    using clock = std::chrono::steady_clock;
+    Sampler sampler(cuda.config.vocab_size, temperature, 22);
+    const int n_prompt = static_cast<int>(prompt.size());
+    for (int pos = 0; pos + 1 < n_prompt; pos++) {
+        forward(cuda, state, prompt[static_cast<size_t>(pos)], pos);
+    }
+
+    OverlapRun run;
+    std::vector<double> queue_us;
+    std::vector<double> token_us;
+    generate_start(cuda, state, sampler, n_prompt - 1, prompt.back());
+    generate_queue(cuda, state, sampler, n_prompt - 1);
+    clock::time_point last = clock::now();
+    for (int pos = n_prompt; pos <= stop_pos; pos++) {
+        const clock::time_point t0 = clock::now();
+        generate_queue(cuda, state, sampler, pos);
+        const clock::time_point t1 = clock::now();
+        run.tokens.push_back(generate_result(state, pos));
+        const clock::time_point t2 = clock::now();
+        queue_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        token_us.push_back(std::chrono::duration<double, std::micro>(t2 - last).count());
+        last = t2;
+    }
+    run.queue_us = median(queue_us);
+    run.token_us = median(token_us);
+    return run;
+}
+
+// overlap scheduling and the token graph together, on one state, through the generate_* API like main:
+// - generate_queue only queues: it must not wait for the GPU, so the CPU stays one token ahead
+// - every run stops early with a replay still in flight; the next run (recapture, same graph, or the blocking path)
+//   must not see its writes to pos_device, the ring, draws or the host slots
+void test_overlap_graph(const Model &, const Model & cuda) {
+    const int seq_len = cuda.config.seq_len;
+    RunState state(cuda.config, DEVICE_TYPE_CUDA);
+
+    struct Run {
+        const char * name;
+        float        temperature;
+        int          n_prompt;
+        int          stop_pos;
+    };
+    const Run runs[] = {
+        {"greedy full",                0.0f, 1, seq_len - 1},
+        {"T=1 after a full run",       1.0f, 5, 40},          // recapture with a replay in flight
+        {"greedy after an early stop", 0.0f, 9, 60},          // recapture again
+        {"greedy same graph",          0.0f, 3, 30},          // no recapture, old replay of the same graph in flight
+    };
+    for (const Run & run: runs) {
+        const std::vector<int> prompt = make_prompt(cuda.config, run.n_prompt);
+        const OverlapRun actual = generate_overlapped(cuda, state, prompt, run.temperature, run.stop_pos);
+        char test[96];
+        std::snprintf(test, sizeof(test), "overlap graph %s", run.name);
+        if (!expect_tokens(test, run.n_prompt, actual.tokens, generate_reference(cuda, prompt, run.temperature, run.stop_pos + 1))) {
+            return;
+        }
+        if (report) {
+            std::fprintf(stderr, "%-50s generate_queue %.1f us, one token %.1f us\n", test, actual.queue_us, actual.token_us);
+        }
+        // a wait inside generate_queue makes a call last about one token; 4x leaves room for timing noise
+        if (run.stop_pos - run.n_prompt >= 30 && !(actual.queue_us * 4.0 < actual.token_us)) {
+            std::fprintf(stderr, "%s: generate_queue takes %.1f us, one token %.1f us; queueing waits for the GPU\n", test, actual.queue_us, actual.token_us);
+            failures++;
+        }
+    }
+
+    // the blocking path on the same state, with the last replay still in flight, then the graph again
+    const std::vector<int> prompt = make_prompt(cuda.config, 4);
+    if (!expect_tokens("overlap graph blocking after an early stop", 4, generate_blocking(cuda, state, prompt, 1.0f, 50), generate_reference(cuda, prompt, 1.0f, 50))) {
+        return;
+    }
+    expect_tokens("overlap graph T=1 after the blocking path", 4, generate_overlapped(cuda, state, prompt, 1.0f, 49).tokens, generate_reference(cuda, prompt, 1.0f, 50));
 }
 
 enum test_tier {
@@ -1008,6 +1361,8 @@ const TestCase tests[] = {
     {"sample_nan",              TEST_TIER_UNIT,        test_sample_nan,              nullptr},
     {"embed",                   TEST_TIER_UNIT,        test_embed,                   nullptr},
     {"sample_queue",            TEST_TIER_UNIT,        test_sample_queue,            nullptr},
+    {"sample_pos",              TEST_TIER_UNIT,        test_sample_pos,              nullptr},
+    {"token_graph_synthetic",   TEST_TIER_UNIT,        test_token_graph_synthetic,   nullptr},
     {"sample_edge_sweep",       TEST_TIER_INTEGRATION, test_sample_edge_sweep,       nullptr},
     {"synthetic_model",         TEST_TIER_INTEGRATION, test_synthetic_model,         nullptr},
     {"model_upload",            TEST_TIER_INTEGRATION, nullptr,                      test_model_upload},
@@ -1017,6 +1372,9 @@ const TestCase tests[] = {
     {"sample_next",             TEST_TIER_INTEGRATION, nullptr,                      test_sample_next},
     {"sample_next_temperature", TEST_TIER_INTEGRATION, nullptr,                      test_sample_next_temperature},
     {"generate",                TEST_TIER_INTEGRATION, nullptr,                      test_generate},
+    {"token_graph",             TEST_TIER_INTEGRATION, nullptr,                      test_token_graph},
+    {"token_graph_recapture",   TEST_TIER_INTEGRATION, nullptr,                      test_token_graph_recapture},
+    {"overlap_graph",           TEST_TIER_INTEGRATION, nullptr,                      test_overlap_graph},
 };
 
 }  // namespace

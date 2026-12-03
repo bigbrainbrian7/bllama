@@ -95,12 +95,14 @@ void rmsnorm_cuda(std::span<float> o, std::span<const float> x, std::span<const 
     CUDA_CHECK(cudaGetLastError());
 }
 
-// one thread per (even, odd) pair of q
-static __global__ void rope_kernel(float * q, float * k, int pos, int head_dim, int q_dim, int kv_dim) {
+// one thread per (even, odd) pair of q, and of row *pos_ptr of the key cache
+static __global__ void rope_kernel(float * q, float * key, const int * pos_ptr, int head_dim, int q_dim, int kv_dim) {
     const int i = 2 * (blockIdx.x * blockDim.x + threadIdx.x);
     if (i >= q_dim) {
         return;
     }
+    const int pos = *pos_ptr;
+    float *   k   = key + static_cast<size_t>(pos) * kv_dim;
     const int   head_pos = i % head_dim;
     const float freq     = 1.0f / powf(10000.0f, head_pos / static_cast<float>(head_dim));
     const float theta    = pos * freq;
@@ -120,10 +122,10 @@ static __global__ void rope_kernel(float * q, float * k, int pos, int head_dim, 
     }
 }
 
-void rope_cuda(std::span<float> q, std::span<float> k, int pos, int head_dim) {
+void rope_cuda(std::span<float> q, std::span<float> key, const int * pos, int head_dim, int kv_dim) {
     const int q_dim    = static_cast<int>(q.size());
     const int n_blocks = (q_dim / 2 + block_size - 1) / block_size;
-    rope_kernel<<<n_blocks, block_size>>>(q.data(), k.data(), pos, head_dim, q_dim, static_cast<int>(k.size()));
+    rope_kernel<<<n_blocks, block_size>>>(q.data(), key.data(), pos, head_dim, q_dim, kv_dim);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -154,8 +156,9 @@ void add_cuda(std::span<float> x, std::span<const float> y) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-// one block per head: threads split the positions for the scores, then split head_dim for the weighted sum
-static __global__ void attention_kernel(float * xb, float * att, const float * q, const float * key, const float * value, int pos, int head_dim, int kv_dim, int kv_mul, int seq_len) {
+// one block per head: threads split the positions 0..*pos_ptr for the scores, then split head_dim for the weighted sum
+static __global__ void attention_kernel(float * xb, float * att, const float * q, const float * key, const float * value, const int * pos_ptr, int head_dim, int kv_dim, int kv_mul, int seq_len) {
+    const int pos = *pos_ptr;
     const int     h                 = blockIdx.x;
     const float * q_h               = q + h * head_dim;
     float *       att_h             = att + static_cast<size_t>(h) * seq_len;
@@ -195,7 +198,7 @@ static __global__ void attention_kernel(float * xb, float * att, const float * q
     }
 }
 
-void attention_cuda(std::span<float> xb, std::span<float> att, std::span<const float> q, std::span<const float> key, std::span<const float> value, int pos, int n_heads, int n_kv_heads, int seq_len) {
+void attention_cuda(std::span<float> xb, std::span<float> att, std::span<const float> q, std::span<const float> key, std::span<const float> value, const int * pos, int n_heads, int n_kv_heads, int seq_len) {
     const int head_dim = static_cast<int>(q.size()) / n_heads;
     const int kv_dim   = n_kv_heads * head_dim;
     const int kv_mul   = n_heads / n_kv_heads;
@@ -246,10 +249,14 @@ static __global__ void matmul_add_kernel(float * o, const float * x, const float
     }
 }
 
-// one warp per output row over q, then k, then v rows; a warp's row is in one matrix, so the choice is warp-uniform
-static __global__ void matmul_qkv_kernel(float * q, float * k, float * v, const float * x, const float * wq, const float * wk, const float * wv, int n, int q_dim, int kv_dim) {
-    int       row  = blockIdx.x * (blockDim.x / warp_size) + threadIdx.x / warp_size;
-    const int lane = threadIdx.x % warp_size;
+// one warp per output row over q, then k, then v rows; a warp's row is in one matrix, so the choice is warp-uniform;
+// k and v are written to row *pos_ptr of the caches
+static __global__ void matmul_qkv_kernel(float * q, float * key, float * value, const float * x, const float * wq, const float * wk, const float * wv, const int * pos_ptr, int n, int q_dim, int kv_dim) {
+    int          row    = blockIdx.x * (blockDim.x / warp_size) + threadIdx.x / warp_size;
+    const int    lane   = threadIdx.x % warp_size;
+    const size_t offset = static_cast<size_t>(*pos_ptr) * kv_dim;
+    float *      k      = key + offset;
+    float *      v      = value + offset;
 
     float *       o = nullptr;
     const float * w = nullptr;
@@ -288,11 +295,11 @@ void matmul_add_cuda(std::span<float> o, std::span<const float> x, std::span<con
     CUDA_CHECK(cudaGetLastError());
 }
 
-void matmul_qkv_cuda(std::span<float> q, std::span<float> k, std::span<float> v, std::span<const float> x, std::span<const float> wq, std::span<const float> wk, std::span<const float> wv, int n, int q_dim, int kv_dim) {
+void matmul_qkv_cuda(std::span<float> q, std::span<float> key, std::span<float> value, std::span<const float> x, std::span<const float> wq, std::span<const float> wk, std::span<const float> wv, const int * pos, int n, int q_dim, int kv_dim) {
     constexpr int rows_per_block = 8;
     const int rows     = q_dim + 2 * kv_dim;
     const int n_blocks = (rows + rows_per_block - 1) / rows_per_block;
-    matmul_qkv_kernel<<<n_blocks, rows_per_block * warp_size>>>(q.data(), k.data(), v.data(), x.data(), wq.data(), wk.data(), wv.data(), n, q_dim, kv_dim);
+    matmul_qkv_kernel<<<n_blocks, rows_per_block * warp_size>>>(q.data(), key.data(), value.data(), x.data(), wq.data(), wk.data(), wv.data(), pos, n, q_dim, kv_dim);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -404,9 +411,21 @@ static __device__ float block_scan_exclusive(float v, float & total) {
 
 static constexpr int sample_block_size = 1024;
 
+// only thread 0 of the last block calls it: writes the token, resets the blocks-done counter, and with pos_ptr
+// writes into the ring slot after *pos_ptr and then advances *pos_ptr
+static __device__ void sample_finish(int token, int * out, int * scratch, int * pos_ptr, int * ring) {
+    if (pos_ptr != nullptr) {
+        out = ring + (*pos_ptr + 1) % token_ring_size;
+        *pos_ptr += 1;
+    }
+    *out       = token;
+    scratch[1] = 0;
+}
+
 // each block reduces one chunk of the logits to a partial result, the last block to finish combines them:
-// argmax for temperature 0, else softmax sampling, where each block's sum is rescaled to the global max; the token goes to *out
-static __global__ void sample_kernel(const float * logits, int n, float temperature, float r, float * partials, int * scratch, int * out) {
+// argmax for temperature 0, else softmax sampling, where each block's sum is rescaled to the global max; the token goes to *out;
+// with pos_ptr, r is draws[*pos_ptr] and the token goes to the ring (see sample_finish)
+static __global__ void sample_kernel(const float * logits, int n, float temperature, float r, const float * draws, int * pos_ptr, int * ring, float * partials, int * scratch, int * out) {
     const int  chunk  = (n + gridDim.x - 1) / gridDim.x;
     const int  begin  = min(static_cast<int>(blockIdx.x) * chunk, n);
     const int  end    = min(begin + chunk, n);
@@ -474,8 +493,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
         }
         block_reduce_argmax(v, i);
         if (threadIdx.x == 0) {
-            *out       = i;
-            scratch[1] = 0;
+            sample_finish(i, out, scratch, pos_ptr, ring);
         }
         return;
     }
@@ -495,7 +513,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
             total += part[2 * b + 1] > 0.0f ? part[2 * b + 1] * expf(part[2 * b] - mx) : 0.0f;
         }
         global_max = mx;
-        target     = r * total;
+        target     = (pos_ptr != nullptr ? draws[*pos_ptr] : r) * total;
         // like the CPU, rounding can leave the target past the end, then the last index is picked
         pick_block = -1;
         float base = 0.0f;
@@ -512,8 +530,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
     __syncthreads();
     if (pick_block < 0) {
         if (threadIdx.x == 0) {
-            *out       = n - 1;
-            scratch[1] = 0;
+            sample_finish(n - 1, out, scratch, pos_ptr, ring);
         }
         return;
     }
@@ -562,20 +579,24 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        *out       = found != INT_MAX ? found : chunk_end - 1;
-        scratch[1] = 0;
+        sample_finish(found != INT_MAX ? found : chunk_end - 1, out, scratch, pos_ptr, ring);
     }
 }
 
-static void sample_launch(std::span<const float> logits, float temperature, float r, int n_blocks, std::span<float> partials, std::span<int> scratch, int * out) {
+static void sample_launch(std::span<const float> logits, float temperature, float r, const float * draws, int * pos, int * ring, int n_blocks, std::span<float> partials, std::span<int> scratch, int * out) {
     assert(n_blocks >= 1 && n_blocks <= sample_blocks_max);
     assert(partials.size() >= 2 * static_cast<size_t>(n_blocks) && scratch.size() >= 2 + static_cast<size_t>(n_blocks));
-    sample_kernel<<<n_blocks, sample_block_size>>>(logits.data(), static_cast<int>(logits.size()), temperature, r, partials.data(), scratch.data(), out);
+    sample_kernel<<<n_blocks, sample_block_size>>>(logits.data(), static_cast<int>(logits.size()), temperature, r, draws, pos, ring, partials.data(), scratch.data(), out);
     CUDA_CHECK(cudaGetLastError());
 }
 
 void sample_cuda(std::span<const float> logits, float temperature, float r, int n_blocks, std::span<float> partials, std::span<int> scratch) {
-    sample_launch(logits, temperature, r, n_blocks, partials, scratch, scratch.data());
+    sample_launch(logits, temperature, r, nullptr, nullptr, nullptr, n_blocks, partials, scratch, scratch.data());
+}
+
+void sample_pos_cuda(std::span<const float> logits, float temperature, std::span<const float> draws, int * pos, int n_blocks, std::span<float> partials, std::span<int> scratch, std::span<int> ring) {
+    assert(ring.size() == token_ring_size);
+    sample_launch(logits, temperature, 0.0f, draws.data(), pos, ring.data(), n_blocks, partials, scratch, nullptr);
 }
 
 // block count for sample_kernel
@@ -591,24 +612,28 @@ int sample_next_cuda(RunState & state, float temperature, float r) {
     return token;
 }
 
-// same steps as forward_cpu after the embedding, which the caller has queued into state.x; the logits stay in state.logits_device
-static void forward_layers_cuda(const Model & model, RunState & state, int pos) {
+// writes pos to state.pos_device, ordered before later work on the compute stream
+static void pos_set_cuda(RunState & state, int pos) {
+    // from pageable memory the source is staged before the call returns, so the local is safe to go out of scope
+    CUDA_CHECK(cudaMemcpyAsync(state.pos_device.data(), &pos, sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+}
+
+// same steps as forward_cpu after the embedding, which the caller has queued into state.x; pos is read from state.pos_device
+// on the GPU, so a captured graph replays at the current pos; the logits stay in state.logits_device
+static void forward_layers_cuda(const Model & model, RunState & state) {
     const Config & config = model.config;
     const int dim      = config.dim;
     const int head_dim = dim / config.n_heads;
     const int kv_dim   = config.n_kv_heads * head_dim;
+    const int * pos    = state.pos_device.data();
 
     for (const auto & block: model.blocks) {
         LayerCache & cache = state.kv_cache[static_cast<size_t>(block._layer_i)];
         rmsnorm_cuda(state.xb, state.x, block._rms_attention_weights);
 
-        const size_t           cache_offset = static_cast<size_t>(pos) * kv_dim;
-        const std::span<float> key_pos      = cache.key.subspan(cache_offset, static_cast<size_t>(kv_dim));
-        const std::span<float> value_pos    = cache.value.subspan(cache_offset, static_cast<size_t>(kv_dim));
+        matmul_qkv_cuda(state.q, cache.key, cache.value, state.xb, block._wq, block._wk, block._wv, pos, dim, dim, kv_dim);
 
-        matmul_qkv_cuda(state.q, key_pos, value_pos, state.xb, block._wq, block._wk, block._wv, dim, dim, kv_dim);
-
-        rope_cuda(state.q, key_pos, pos, head_dim);
+        rope_cuda(state.q, cache.key, pos, head_dim, kv_dim);
 
         attention_cuda(state.xb, state.att, state.q, cache.key, cache.value, pos, config.n_heads, config.n_kv_heads, config.seq_len);
 
@@ -632,28 +657,23 @@ void forward_queue_cuda(const Model & model, RunState & state, int token, int po
     // the CPU only queues work here, the GPU runs it later
     trace_push("forward cuda launch");
     device_copy_async_cuda(state.x.data(), model.token_embedding_table.data() + static_cast<size_t>(token) * dim, dim);
-    forward_layers_cuda(model, state, pos);
+    pos_set_cuda(state, pos);
+    forward_layers_cuda(model, state);
     trace_pop();
 }
 
-// x = row *token of table, the token id is read on the GPU
-static __global__ void embed_kernel(float * x, const float * table, const int * token, int dim) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+// x = row ring[*pos_ptr % token_ring_size] of table, the token id is read on the GPU
+static __global__ void embed_kernel(float * x, const float * table, const int * ring, const int * pos_ptr, int dim) {
+    const int i     = blockIdx.x * blockDim.x + threadIdx.x;
+    const int token = ring[*pos_ptr % token_ring_size];
     if (i < dim) {
-        x[i] = table[static_cast<size_t>(*token) * dim + i];
+        x[i] = table[static_cast<size_t>(token) * dim + i];
     }
 }
 
-void embed_cuda(std::span<float> x, std::span<const float> table, const int * token, int dim) {
-    embed_kernel<<<(dim + block_size - 1) / block_size, block_size>>>(x.data(), table.data(), token, dim);
+void embed_cuda(std::span<float> x, std::span<const float> table, const int * ring, const int * pos, int dim) {
+    embed_kernel<<<(dim + block_size - 1) / block_size, block_size>>>(x.data(), table.data(), ring, pos, dim);
     CUDA_CHECK(cudaGetLastError());
-}
-
-void forward_queue_slot_cuda(const Model & model, RunState & state, int slot, int pos) {
-    trace_push("forward cuda launch");
-    embed_cuda(state.x, model.token_embedding_table, state.token_ring.data() + slot, model.config.dim);
-    forward_layers_cuda(model, state, pos);
-    trace_pop();
 }
 
 // kernels run on the per-thread default stream (nvcc --default-stream per-thread), the token copies on their own stream,
@@ -663,11 +683,18 @@ struct DeviceQueue {
     cudaEvent_t  sampled[token_ring_size]; // token_ring[slot] written, recorded on the compute stream
     cudaEvent_t  copied[token_ring_size];  // host[slot] holds it, recorded on the copy stream
     int *        host;                     // pinned, so the copy can run while the GPU computes
+
+    // token graph and what its capture recorded besides the state's own buffers
+    cudaGraphExec_t graph;
+    const Model *   graph_model;
+    const float *   graph_weights;
+    float           graph_temperature;
 };
 
 DeviceQueue * queue_init_cuda(int n_slots) {
     assert(n_slots == token_ring_size);
     DeviceQueue * queue = new DeviceQueue();
+    queue->graph = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&queue->copy, cudaStreamNonBlocking));
     for (int i = 0; i < n_slots; i++) {
         CUDA_CHECK(cudaEventCreateWithFlags(&queue->sampled[i], cudaEventDisableTiming));
@@ -683,6 +710,9 @@ void queue_free_cuda(DeviceQueue * queue) {
     }
     // a copy may still be in flight into the pinned slots
     CUDA_CHECK(cudaStreamSynchronize(queue->copy));
+    if (queue->graph != nullptr) {
+        CUDA_CHECK(cudaGraphExecDestroy(queue->graph));
+    }
     for (int i = 0; i < token_ring_size; i++) {
         CUDA_CHECK(cudaEventDestroy(queue->sampled[i]));
         CUDA_CHECK(cudaEventDestroy(queue->copied[i]));
@@ -692,15 +722,20 @@ void queue_free_cuda(DeviceQueue * queue) {
     delete queue;
 }
 
-void sample_queue_cuda(RunState & state, float temperature, float r, int slot) {
+// queues the copy of token_ring[slot] to the host after the work already queued on the compute stream
+static void token_copy_queue_cuda(RunState & state, int slot) {
     DeviceQueue & queue = *state.queue;
     int *         token = state.token_ring.data() + slot;
-    sample_launch(state.logits_device, temperature, r, sample_blocks, state.sample_partials, state.sample_scratch, token);
     // the copy waits for the sampling on the GPU, the CPU does not wait at all
     CUDA_CHECK(cudaEventRecord(queue.sampled[slot], cudaStreamPerThread));
     CUDA_CHECK(cudaStreamWaitEvent(queue.copy, queue.sampled[slot], 0));
     CUDA_CHECK(cudaMemcpyAsync(queue.host + slot, token, sizeof(int), cudaMemcpyDeviceToHost, queue.copy));
     CUDA_CHECK(cudaEventRecord(queue.copied[slot], queue.copy));
+}
+
+void sample_queue_cuda(RunState & state, float temperature, float r, int slot) {
+    sample_launch(state.logits_device, temperature, r, nullptr, nullptr, nullptr, sample_blocks, state.sample_partials, state.sample_scratch, state.token_ring.data() + slot);
+    token_copy_queue_cuda(state, slot);
 }
 
 int token_result_cuda(RunState & state, int slot) {
@@ -712,4 +747,41 @@ int token_result_cuda(RunState & state, int slot) {
 void token_set_cuda(RunState & state, int slot, int token) {
     // from pageable memory the source is staged before the call returns, so the local is safe to go out of scope
     CUDA_CHECK(cudaMemcpyAsync(state.token_ring.data() + slot, &token, sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
+}
+
+void token_graph_start_cuda(const Model & model, RunState & state, float temperature, std::span<const float> draws, int pos, int token) {
+    DeviceQueue & queue = *state.queue;
+    assert(draws.size() == state.draws.size());
+    token_set_cuda(state, pos % token_ring_size, token);
+    pos_set_cuda(state, pos);
+    // pageable source, staged before the call returns like token_set_cuda
+    CUDA_CHECK(cudaMemcpyAsync(state.draws.data(), draws.data(), draws.size_bytes(), cudaMemcpyHostToDevice, cudaStreamPerThread));
+
+    if (queue.graph != nullptr && queue.graph_model == &model && queue.graph_weights == model.data && queue.graph_temperature == temperature) {
+        return;
+    }
+    trace_push("token graph capture");
+    // work queued above is not part of the capture, it still runs first in stream order
+    cudaGraph_t graph = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
+    embed_cuda(state.x, model.token_embedding_table, state.token_ring.data(), state.pos_device.data(), model.config.dim);
+    forward_layers_cuda(model, state);
+    sample_pos_cuda(state.logits_device, temperature, state.draws, state.pos_device.data(), sample_blocks, state.sample_partials, state.sample_scratch, state.token_ring);
+    CUDA_CHECK(cudaStreamEndCapture(cudaStreamPerThread, &graph));
+    if (queue.graph != nullptr) {
+        CUDA_CHECK(cudaGraphExecDestroy(queue.graph));
+    }
+    CUDA_CHECK(cudaGraphInstantiate(&queue.graph, graph, 0));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    queue.graph_model       = &model;
+    queue.graph_weights     = model.data;
+    queue.graph_temperature = temperature;
+    trace_pop();
+}
+
+void token_graph_queue_cuda(RunState & state, int slot) {
+    DeviceQueue & queue = *state.queue;
+    assert(queue.graph != nullptr);
+    CUDA_CHECK(cudaGraphLaunch(queue.graph, cudaStreamPerThread));
+    token_copy_queue_cuda(state, slot);
 }
