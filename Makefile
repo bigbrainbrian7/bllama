@@ -55,14 +55,17 @@ $(BUILD_DIR)/tools/%.o: tools/%.cpp | $(BUILD_DIR)/tools
 $(BUILD_DIR) $(BUILD_DIR)/tests $(BUILD_DIR)/tools:
 	mkdir -p $@
 
-.PHONY: run test sanitize bench clean
+.PHONY: run test test-full sanitize bench clean
 
 run: $(TARGET)
 	./$(TARGET)
 
-# exit code 77 means skipped, it is reported but does not fail the run
-test: $(TEST_TARGETS)
-	@for t in $(TEST_TARGETS); do echo "== $$t"; ./$$t ./models/stories15M.bin; rc=$$?; if [ $$rc -eq 77 ]; then echo "(skipped)"; elif [ $$rc -ne 0 ]; then exit 1; fi; done
+# test runs the unit tier of cuda_test (a few seconds, on every change), test-full adds the integration tier (before a commit);
+# the other test binaries are fast and always run in full. Exit code 77 means skipped, it is reported but does not fail the run
+test:      TEST_TIER = unit
+test-full: TEST_TIER = all
+test test-full: $(TEST_TARGETS)
+	@for t in $(TEST_TARGETS); do echo "== $$t"; ./$$t ./models/stories15M.bin $(TEST_TIER); rc=$$?; if [ $$rc -eq 77 ]; then echo "(skipped)"; elif [ $$rc -ne 0 ]; then exit 1; fi; done
 
 # runs the CUDA tests under each compute-sanitizer tool, memcheck also reports device memory leaks
 sanitize: $(BUILD_DIR)/cuda_test

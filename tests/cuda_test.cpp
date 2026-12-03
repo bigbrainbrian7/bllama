@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <memory>
 #include <limits>
 #include <random>
 #include <span>
@@ -380,7 +381,7 @@ void test_forward(const Model & host, const Model & cuda) {
 }
 
 // a new sequence on a used state must match a fresh state, and repeated runs must match bit for bit
-void test_state_reuse(const Model & cuda) {
+void test_state_reuse(const Model &, const Model & cuda) {
     std::mt19937 rng(8);
     std::uniform_int_distribution<int> dist(0, cuda.config.vocab_size - 1);
     constexpr int n = 40;
@@ -413,7 +414,7 @@ void test_state_reuse(const Model & cuda) {
 }
 
 // leaks are reported by make CUDA=1 sanitize (memcheck --leak-check full), this checks that repeated setup works
-void test_create_destroy(const Model & host) {
+void test_create_destroy(const Model & host, const Model &) {
     for (int i = 0; i < 20; i++) {
         const Model cuda(host, DEVICE_TYPE_CUDA);
         RunState state(cuda.config, DEVICE_TYPE_CUDA);
@@ -853,37 +854,84 @@ void test_sample_next_temperature(const Model & host, const Model & cuda) {
     }
 }
 
+enum test_tier {
+    TEST_TIER_UNIT        = 0, // one kernel at a time, no model file, run on every change
+    TEST_TIER_INTEGRATION = 1, // whole forward passes and long sweeps, run before a commit
+};
+
+// a test takes no arguments, or the host model and its CUDA copy
+struct TestCase {
+    const char * name;
+    test_tier    tier;
+    void      (* run)();
+    void      (* run_model)(const Model & host, const Model & cuda);
+};
+
+const TestCase tests[] = {
+    {"matmul",                  TEST_TIER_UNIT,        test_matmul,                  nullptr},
+    {"matmul_qkv",              TEST_TIER_UNIT,        test_matmul_qkv,              nullptr},
+    {"matmul_add",              TEST_TIER_UNIT,        test_matmul_add,              nullptr},
+    {"rmsnorm",                 TEST_TIER_UNIT,        test_rmsnorm,                 nullptr},
+    {"rope",                    TEST_TIER_UNIT,        test_rope,                    nullptr},
+    {"swiglu_add",              TEST_TIER_UNIT,        test_swiglu_add,              nullptr},
+    {"attention",               TEST_TIER_UNIT,        test_attention,               nullptr},
+    {"sample_argmax",           TEST_TIER_UNIT,        test_sample_argmax,           nullptr},
+    {"sample_temperature",      TEST_TIER_UNIT,        test_sample_temperature,      nullptr},
+    {"sample_edges",            TEST_TIER_UNIT,        test_sample_edges,            nullptr},
+    {"sample_no_mass",          TEST_TIER_UNIT,        test_sample_no_mass,          nullptr},
+    {"sample_nan",              TEST_TIER_UNIT,        test_sample_nan,              nullptr},
+    {"sample_edge_sweep",       TEST_TIER_INTEGRATION, test_sample_edge_sweep,       nullptr},
+    {"synthetic_model",         TEST_TIER_INTEGRATION, test_synthetic_model,         nullptr},
+    {"model_upload",            TEST_TIER_INTEGRATION, nullptr,                      test_model_upload},
+    {"forward",                 TEST_TIER_INTEGRATION, nullptr,                      test_forward},
+    {"state_reuse",             TEST_TIER_INTEGRATION, nullptr,                      test_state_reuse},
+    {"create_destroy",          TEST_TIER_INTEGRATION, nullptr,                      test_create_destroy},
+    {"sample_next",             TEST_TIER_INTEGRATION, nullptr,                      test_sample_next},
+    {"sample_next_temperature", TEST_TIER_INTEGRATION, nullptr,                      test_sample_next_temperature},
+};
+
 }  // namespace
 
+// usage: cuda_test [checkpoint] [unit|integration|all] [name filter]
 int main(int argc, char ** argv) {
     const char * checkpoint = argc > 1 ? argv[1] : "./models/stories15M.bin";
+    const char * tier       = argc > 2 ? argv[2] : "all";
+    const char * filter     = argc > 3 ? argv[3] : "";
     report = std::getenv("BLLAMA_TEST_REPORT") != nullptr;
 
-    test_matmul();
-    test_matmul_qkv();
-    test_matmul_add();
-    test_rmsnorm();
-    test_rope();
-    test_swiglu_add();
-    test_attention();
-    test_synthetic_model();
+    const bool all = std::strcmp(tier, "all") == 0;
+    if (!all && std::strcmp(tier, "unit") != 0 && std::strcmp(tier, "integration") != 0) {
+        std::fprintf(stderr, "usage: %s [checkpoint] [unit|integration|all] [name filter]\n", argv[0]);
+        return 1;
+    }
+    const test_tier selected_tier = std::strcmp(tier, "unit") == 0 ? TEST_TIER_UNIT : TEST_TIER_INTEGRATION;
 
-    const Model host(checkpoint);
-    const Model cuda(host, DEVICE_TYPE_CUDA);
-    test_model_upload(host, cuda);
-    test_forward(host, cuda);
-    test_state_reuse(cuda);
-    test_create_destroy(host);
-    test_sample_argmax();
-    test_sample_temperature();
-    test_sample_edges();
-    test_sample_no_mass();
-    test_sample_edge_sweep();
-    test_sample_nan();
-    test_sample_next(host, cuda);
-    test_sample_next_temperature(host, cuda);
+    // the model is only loaded when a selected test needs it, so unit runs skip the upload
+    std::unique_ptr<Model> host;
+    std::unique_ptr<Model> cuda;
+    int n_run = 0;
+    for (const TestCase & test: tests) {
+        if ((!all && test.tier != selected_tier) || std::strstr(test.name, filter) == nullptr) {
+            continue;
+        }
+        if (test.run != nullptr) {
+            test.run();
+        } else {
+            if (!host) {
+                host = std::make_unique<Model>(checkpoint);
+                cuda = std::make_unique<Model>(*host, DEVICE_TYPE_CUDA);
+            }
+            test.run_model(*host, *cuda);
+        }
+        n_run++;
+    }
 
-    std::puts(failures == 0 ? "PASS" : "FAIL");
+    // a filter that matches nothing must not look like a pass
+    if (n_run == 0) {
+        std::fprintf(stderr, "no test matches tier %s and filter \"%s\"\n", tier, filter);
+        return 1;
+    }
+    std::printf("%s (%d %s tests)\n", failures == 0 ? "PASS" : "FAIL", n_run, tier);
     return failures == 0 ? 0 : 1;
 }
 
