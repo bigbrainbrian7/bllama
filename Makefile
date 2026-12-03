@@ -22,7 +22,8 @@ ifdef CUDA
 CUDA_HOME ?= /usr/local/cuda
 NVCC      ?= $(CUDA_HOME)/bin/nvcc
 NVCCFLAGS ?= -O2 -g -arch=native
-override NVCCFLAGS += -std=c++20 -Xcompiler -Wall,-Wextra,-march=native
+# per-thread default stream: kernels do not implicitly wait for the token copy stream
+override NVCCFLAGS += -std=c++20 --default-stream per-thread -Xcompiler -Wall,-Wextra,-march=native
 override CPPFLAGS  += -DBLLAMA_CUDA -I$(CUDA_HOME)/include
 OBJECTS += $(patsubst src/%.cu,$(BUILD_DIR)/%.o,$(wildcard src/*.cu))
 LDLIBS  += -L$(CUDA_HOME)/lib64 -lcudart

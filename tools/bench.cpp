@@ -144,17 +144,28 @@ int main(int argc, char ** argv) {
         trace_pop();
 
         trace_push("generate");
-        int token = token_gen;
-        for (int i = 0; i < n_gen; i++) {
-            const auto ts = bench_clock::now();
-            if (!sample) {
-                forward(model, state, token, n_prompt + i);
-            } else {
-                // sample_next waits for the forward pass, so the time still covers all GPU work
-                forward_queue(model, state, token, n_prompt + i);
-                token = sample_next(state, sampler);
+        if (!sample) {
+            for (int i = 0; i < n_gen; i++) {
+                const auto ts = bench_clock::now();
+                forward(model, state, token_gen, n_prompt + i);
+                t_gen[static_cast<size_t>(r) * n_gen + i] = seconds(bench_clock::now() - ts);
             }
-            t_gen[static_cast<size_t>(r) * n_gen + i] = seconds(bench_clock::now() - ts);
+        } else if (n_gen > 0) {
+            // overlap scheduling like main: the forward pass of pos + 1 is queued before the token of pos is read,
+            // so a token's time is the time between two results, which adds up to the wall time
+            generate_start(state, n_prompt, token_gen);
+            auto ts = bench_clock::now();
+            generate_queue(model, state, sampler, n_prompt);
+            for (int i = 0; i < n_gen; i++) {
+                const int pos = n_prompt + i;
+                if (i + 1 < n_gen) {
+                    generate_queue(model, state, sampler, pos + 1);
+                }
+                generate_result(state, pos + 1);
+                const auto now = bench_clock::now();
+                t_gen[static_cast<size_t>(r) * n_gen + i] = seconds(now - ts);
+                ts = now;
+            }
         }
         trace_pop();
     }

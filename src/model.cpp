@@ -62,8 +62,9 @@ RunState::RunState(const Config & c, device_type device) : device(device) {
     const size_t logits_device_size = device == DEVICE_TYPE_CPU ? 0 : vocab_size;
     const size_t partials_size      = device == DEVICE_TYPE_CPU ? 0 : 2 * sample_blocks_max;
     const size_t scratch_size       = device == DEVICE_TYPE_CPU ? 0 : 2 + sample_blocks_max;
+    const size_t ring_size          = device == DEVICE_TYPE_CPU ? 0 : token_ring_size;
 
-    size = 3 * dim + 2 * hidden_dim + q_dim + att_size + 2 * n_layers * cache_size + logits_device_size + partials_size + scratch_size;
+    size = 3 * dim + 2 * hidden_dim + q_dim + att_size + 2 * n_layers * cache_size + logits_device_size + partials_size + scratch_size + ring_size;
     data = device_alloc(device, size);
 
     float * ptr = data;
@@ -85,12 +86,26 @@ RunState::RunState(const Config & c, device_type device) : device(device) {
     // ints share the float allocation, only kernels and byte copies ever touch them
     static_assert(sizeof(int) == sizeof(float));
     sample_scratch  = {reinterpret_cast<int *>(ptr), scratch_size}; ptr += scratch_size;
+    token_ring      = {reinterpret_cast<int *>(ptr), ring_size};    ptr += ring_size;
     assert(ptr == data + size);
+
+    token_ring_host.resize(token_ring_size);
+    queue = nullptr;
+#ifdef BLLAMA_CUDA
+    if (device == DEVICE_TYPE_CUDA) {
+        queue = queue_init_cuda(token_ring_size);
+    }
+#endif // BLLAMA_CUDA
 
     logits.resize(vocab_size);
 }
 
 RunState::~RunState() {
+#ifdef BLLAMA_CUDA
+    if (device == DEVICE_TYPE_CUDA) {
+        queue_free_cuda(queue);
+    }
+#endif // BLLAMA_CUDA
     device_free(device, data);
 }
 
@@ -445,6 +460,45 @@ void forward_queue(const Model & model, RunState & state, int token, int pos) {
 #endif // BLLAMA_CUDA
     assert(model.device == DEVICE_TYPE_CPU);
     forward_cpu(model, state, token, pos);
+}
+
+void generate_start(RunState & state, int pos, int token) {
+    const int slot = pos % token_ring_size;
+#ifdef BLLAMA_CUDA
+    if (state.device == DEVICE_TYPE_CUDA) {
+        token_set_cuda(state, slot, token);
+        return;
+    }
+#endif // BLLAMA_CUDA
+    state.token_ring_host[static_cast<size_t>(slot)] = token;
+}
+
+void generate_queue(const Model & model, RunState & state, Sampler & sampler, int pos) {
+    assert(model.device == state.device);
+    const int slot_in  = pos % token_ring_size;
+    const int slot_out = (pos + 1) % token_ring_size;
+#ifdef BLLAMA_CUDA
+    if (state.device == DEVICE_TYPE_CUDA) {
+        forward_queue_slot_cuda(model, state, slot_in, pos);
+        // drawn on the CPU only when sampling, like Sampler::sample, so both paths use the same random stream
+        const float r = sampler.temperature == 0.0f ? 0.0f : sampler.draw();
+        sample_queue_cuda(state, sampler.temperature, r, slot_out);
+        return;
+    }
+#endif // BLLAMA_CUDA
+    // the CPU path is synchronous, the token is ready when this returns
+    forward_cpu(model, state, state.token_ring_host[static_cast<size_t>(slot_in)], pos);
+    state.token_ring_host[static_cast<size_t>(slot_out)] = sampler.sample(state.logits);
+}
+
+int generate_result(RunState & state, int pos) {
+    const int slot = pos % token_ring_size;
+#ifdef BLLAMA_CUDA
+    if (state.device == DEVICE_TYPE_CUDA) {
+        return token_result_cuda(state, slot);
+    }
+#endif // BLLAMA_CUDA
+    return state.token_ring_host[static_cast<size_t>(slot)];
 }
 
 int sample_next(RunState & state, Sampler & sampler) {

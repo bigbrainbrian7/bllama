@@ -38,24 +38,34 @@ void generate(const Model & model, RunState & state, const Tokenizer & tokenizer
     forward(model, state, prompt_tokens[0], 0);
     trace_pop();
 
-    // blocking forward, so the prefill time includes the GPU work
+    // blocking forward, so the prefill time includes the GPU work; the last prompt token is
+    // run by the first generate_queue, which also samples the first new token
+    const int n_prefill = n_prompt - 1;
     const auto prefill_start = clock::now();
     trace_push("prefill");
-    for (int pos = 0; pos < n_prompt; pos++) {
+    for (int pos = 0; pos < n_prefill; pos++) {
         forward(model, state, prompt_tokens[pos], pos);
     }
     trace_pop();
     const auto prefill_end = clock::now();
 
+    // overlap scheduling: the GPU works on pos + 1 while the CPU prints the token of pos
+    generate_start(state, n_prefill, prompt_tokens.back());
+    generate_queue(model, state, sampler, n_prefill);
+
     int token       = prompt_tokens.back();
-    int pos         = n_prompt;
     int n_generated = 0;
     // a \r status line would overwrite the story if both streams share the terminal
     const bool live = isatty(STDERR_FILENO) && !isatty(STDOUT_FILENO);
-    while (true) {
-        // on CUDA the logits never leave the GPU, only the token comes back
-        trace_push("sample");
-        const int next = sample_next(state, sampler);
+    for (int pos = n_prompt; ; pos++) {
+        // the last forward pass is at steps - 1; an EOS below leaves this one queued token unused
+        if (pos < steps) {
+            trace_push("queue");
+            generate_queue(model, state, sampler, pos);
+            trace_pop();
+        }
+        trace_push("wait for token");
+        const int next = generate_result(state, pos);
         trace_pop();
 
         if (next == Tokenizer::bos_id || next == Tokenizer::eos_id) {
@@ -76,8 +86,6 @@ void generate(const Model & model, RunState & state, const Tokenizer & tokenizer
         if (pos >= steps) {
             break;
         }
-        forward_queue(model, state, token, pos);
-        pos++;
     }
     const auto gen_end = clock::now();
     std::cout << '\n';
@@ -88,8 +96,8 @@ void generate(const Model & model, RunState & state, const Tokenizer & tokenizer
     const std::chrono::duration<double> prefill_s = prefill_end - prefill_start;
     const std::chrono::duration<double> gen_s     = gen_end - prefill_end;
     auto rate = [](int n, double s) { return s > 0 ? n / s : 0.0; };
-    std::cerr << "prefill:    " << n_prompt << " tokens in " << prefill_s.count() << "s, "
-              << rate(n_prompt, prefill_s.count()) << " tok/s\n"
+    std::cerr << "prefill:    " << n_prefill << " tokens in " << prefill_s.count() << "s, "
+              << rate(n_prefill, prefill_s.count()) << " tok/s\n"
               << "generation: " << n_generated << " tokens in " << gen_s.count() << "s, "
               << rate(n_generated, gen_s.count()) << " tok/s\n";
 }

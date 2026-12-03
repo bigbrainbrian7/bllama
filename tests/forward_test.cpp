@@ -1,9 +1,11 @@
 #include "model.h"
+#include "sampler.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <iterator>
+#include <vector>
 
 namespace {
 
@@ -47,6 +49,48 @@ bool check_logit(int pos, const char * name, float actual, float expected) {
     return false;
 }
 
+// the CPU path of overlap scheduling must give exactly the tokens of forward + Sampler::sample, one at a time
+bool check_generate(const Model & model, float temperature, int n_prompt, int n_positions) {
+    const int prompt[] = {1, 9038, 2501, 263, 931};
+    std::vector<int> expected;
+    {
+        RunState state(model.config);
+        Sampler sampler(model.config.vocab_size, temperature, 23);
+        for (int pos = 0; pos + 1 < n_prompt; pos++) {
+            forward(model, state, prompt[pos], pos);
+        }
+        int token = prompt[n_prompt - 1];
+        for (int pos = n_prompt - 1; pos + 1 < n_positions; pos++) {
+            std::vector<float> & logits = forward(model, state, token, pos);
+            token = sampler.sample(logits);
+            expected.push_back(token);
+        }
+    }
+
+    std::vector<int> actual;
+    {
+        RunState state(model.config);
+        Sampler sampler(model.config.vocab_size, temperature, 23);
+        for (int pos = 0; pos + 1 < n_prompt; pos++) {
+            forward(model, state, prompt[pos], pos);
+        }
+        generate_start(state, n_prompt - 1, prompt[n_prompt - 1]);
+        generate_queue(model, state, sampler, n_prompt - 1);
+        for (int pos = n_prompt; pos < n_positions; pos++) {
+            if (pos + 1 < n_positions) {
+                generate_queue(model, state, sampler, pos);
+            }
+            actual.push_back(generate_result(state, pos));
+        }
+    }
+
+    if (actual != expected) {
+        std::fprintf(stderr, "generate cpu T=%g prompt %d: tokens differ from the one-at-a-time loop\n", temperature, n_prompt);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -78,6 +122,10 @@ int main(int argc, char ** argv) {
         // feed the expected token so one mismatch does not cascade
         token = step.expected_token;
     }
+
+    // greedy and sampled, with and without a prefill
+    ok &= check_generate(model, 0.0f, 1, 32);
+    ok &= check_generate(model, 1.0f, 5, 32);
 
     std::puts(ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

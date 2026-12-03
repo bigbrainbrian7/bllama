@@ -405,8 +405,8 @@ static __device__ float block_scan_exclusive(float v, float & total) {
 static constexpr int sample_block_size = 1024;
 
 // each block reduces one chunk of the logits to a partial result, the last block to finish combines them:
-// argmax for temperature 0, else softmax sampling, where each block's sum is rescaled to the global max
-static __global__ void sample_kernel(const float * logits, int n, float temperature, float r, float * partials, int * scratch) {
+// argmax for temperature 0, else softmax sampling, where each block's sum is rescaled to the global max; the token goes to *out
+static __global__ void sample_kernel(const float * logits, int n, float temperature, float r, float * partials, int * scratch, int * out) {
     const int  chunk  = (n + gridDim.x - 1) / gridDim.x;
     const int  begin  = min(static_cast<int>(blockIdx.x) * chunk, n);
     const int  end    = min(begin + chunk, n);
@@ -474,7 +474,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
         }
         block_reduce_argmax(v, i);
         if (threadIdx.x == 0) {
-            scratch[0] = i;
+            *out       = i;
             scratch[1] = 0;
         }
         return;
@@ -512,7 +512,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
     __syncthreads();
     if (pick_block < 0) {
         if (threadIdx.x == 0) {
-            scratch[0] = n - 1;
+            *out       = n - 1;
             scratch[1] = 0;
         }
         return;
@@ -562,16 +562,20 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        scratch[0] = found != INT_MAX ? found : chunk_end - 1;
+        *out       = found != INT_MAX ? found : chunk_end - 1;
         scratch[1] = 0;
     }
 }
 
-void sample_cuda(std::span<const float> logits, float temperature, float r, int n_blocks, std::span<float> partials, std::span<int> scratch) {
+static void sample_launch(std::span<const float> logits, float temperature, float r, int n_blocks, std::span<float> partials, std::span<int> scratch, int * out) {
     assert(n_blocks >= 1 && n_blocks <= sample_blocks_max);
     assert(partials.size() >= 2 * static_cast<size_t>(n_blocks) && scratch.size() >= 2 + static_cast<size_t>(n_blocks));
-    sample_kernel<<<n_blocks, sample_block_size>>>(logits.data(), static_cast<int>(logits.size()), temperature, r, partials.data(), scratch.data());
+    sample_kernel<<<n_blocks, sample_block_size>>>(logits.data(), static_cast<int>(logits.size()), temperature, r, partials.data(), scratch.data(), out);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void sample_cuda(std::span<const float> logits, float temperature, float r, int n_blocks, std::span<float> partials, std::span<int> scratch) {
+    sample_launch(logits, temperature, r, n_blocks, partials, scratch, scratch.data());
 }
 
 // block count for sample_kernel
@@ -587,16 +591,12 @@ int sample_next_cuda(RunState & state, float temperature, float r) {
     return token;
 }
 
-// same steps as forward_cpu, the logits stay in state.logits_device
-void forward_queue_cuda(const Model & model, RunState & state, int token, int pos) {
+// same steps as forward_cpu after the embedding, which the caller has queued into state.x; the logits stay in state.logits_device
+static void forward_layers_cuda(const Model & model, RunState & state, int pos) {
     const Config & config = model.config;
     const int dim      = config.dim;
     const int head_dim = dim / config.n_heads;
     const int kv_dim   = config.n_kv_heads * head_dim;
-
-    // the CPU only queues work here, the GPU runs it later
-    trace_push("forward cuda launch");
-    device_copy_async_cuda(state.x.data(), model.token_embedding_table.data() + static_cast<size_t>(token) * dim, dim);
 
     for (const auto & block: model.blocks) {
         LayerCache & cache = state.kv_cache[static_cast<size_t>(block._layer_i)];
@@ -625,5 +625,91 @@ void forward_queue_cuda(const Model & model, RunState & state, int token, int po
 
     rmsnorm_cuda(state.x, state.x, model.rms_final_weight);
     matmul_cuda(state.logits_device, state.x, model.wcls, dim, config.vocab_size);
+}
+
+void forward_queue_cuda(const Model & model, RunState & state, int token, int pos) {
+    const int dim = model.config.dim;
+    // the CPU only queues work here, the GPU runs it later
+    trace_push("forward cuda launch");
+    device_copy_async_cuda(state.x.data(), model.token_embedding_table.data() + static_cast<size_t>(token) * dim, dim);
+    forward_layers_cuda(model, state, pos);
     trace_pop();
+}
+
+// x = row *token of table, the token id is read on the GPU
+static __global__ void embed_kernel(float * x, const float * table, const int * token, int dim) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < dim) {
+        x[i] = table[static_cast<size_t>(*token) * dim + i];
+    }
+}
+
+void embed_cuda(std::span<float> x, std::span<const float> table, const int * token, int dim) {
+    embed_kernel<<<(dim + block_size - 1) / block_size, block_size>>>(x.data(), table.data(), token, dim);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void forward_queue_slot_cuda(const Model & model, RunState & state, int slot, int pos) {
+    trace_push("forward cuda launch");
+    embed_cuda(state.x, model.token_embedding_table, state.token_ring.data() + slot, model.config.dim);
+    forward_layers_cuda(model, state, pos);
+    trace_pop();
+}
+
+// kernels run on the per-thread default stream (nvcc --default-stream per-thread), the token copies on their own stream,
+// so a copy to the host never holds up the next forward pass
+struct DeviceQueue {
+    cudaStream_t copy;
+    cudaEvent_t  sampled[token_ring_size]; // token_ring[slot] written, recorded on the compute stream
+    cudaEvent_t  copied[token_ring_size];  // host[slot] holds it, recorded on the copy stream
+    int *        host;                     // pinned, so the copy can run while the GPU computes
+};
+
+DeviceQueue * queue_init_cuda(int n_slots) {
+    assert(n_slots == token_ring_size);
+    DeviceQueue * queue = new DeviceQueue();
+    CUDA_CHECK(cudaStreamCreateWithFlags(&queue->copy, cudaStreamNonBlocking));
+    for (int i = 0; i < n_slots; i++) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&queue->sampled[i], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&queue->copied[i],  cudaEventDisableTiming));
+    }
+    CUDA_CHECK(cudaMallocHost(&queue->host, n_slots * sizeof(int)));
+    return queue;
+}
+
+void queue_free_cuda(DeviceQueue * queue) {
+    if (queue == nullptr) {
+        return;
+    }
+    // a copy may still be in flight into the pinned slots
+    CUDA_CHECK(cudaStreamSynchronize(queue->copy));
+    for (int i = 0; i < token_ring_size; i++) {
+        CUDA_CHECK(cudaEventDestroy(queue->sampled[i]));
+        CUDA_CHECK(cudaEventDestroy(queue->copied[i]));
+    }
+    CUDA_CHECK(cudaFreeHost(queue->host));
+    CUDA_CHECK(cudaStreamDestroy(queue->copy));
+    delete queue;
+}
+
+void sample_queue_cuda(RunState & state, float temperature, float r, int slot) {
+    DeviceQueue & queue = *state.queue;
+    int *         token = state.token_ring.data() + slot;
+    sample_launch(state.logits_device, temperature, r, sample_blocks, state.sample_partials, state.sample_scratch, token);
+    // the copy waits for the sampling on the GPU, the CPU does not wait at all
+    CUDA_CHECK(cudaEventRecord(queue.sampled[slot], cudaStreamPerThread));
+    CUDA_CHECK(cudaStreamWaitEvent(queue.copy, queue.sampled[slot], 0));
+    CUDA_CHECK(cudaMemcpyAsync(queue.host + slot, token, sizeof(int), cudaMemcpyDeviceToHost, queue.copy));
+    CUDA_CHECK(cudaEventRecord(queue.copied[slot], queue.copy));
+}
+
+int token_result_cuda(RunState & state, int slot) {
+    DeviceQueue & queue = *state.queue;
+    CUDA_CHECK(cudaEventSynchronize(queue.copied[slot]));
+    return queue.host[slot];
+}
+
+void token_set_cuda(RunState & state, int slot, int token) {
+    // from pageable memory the source is staged before the call returns, so the local is safe to go out of scope
+    CUDA_CHECK(cudaMemcpyAsync(state.token_ring.data() + slot, &token, sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
 }

@@ -41,6 +41,13 @@ enum device_type {
 // upper bound for the block count of the GPU sampling kernel
 constexpr int sample_blocks_max = 64;
 
+// overlap scheduling ring: the input token of pos lives in slot pos % token_ring_size,
+// 2 lets the CPU read the token of pos while the GPU already works on pos + 1
+constexpr int token_ring_size = 2;
+
+// copy stream, events and pinned host slots for overlap scheduling, defined in model-cuda.cu
+struct DeviceQueue;
+
 struct LayerCache {
     std::span<float> key;   // (seq_len, kv_dim)
     std::span<float> value; // (seq_len, kv_dim)
@@ -62,6 +69,9 @@ struct RunState {
     std::span<float>        logits_device;   // (vocab_size) empty on CPU, which writes logits directly
     std::span<float>        sample_partials; // (2 * sample_blocks_max) per-block max and sum, empty on CPU
     std::span<int>          sample_scratch;  // (2 + sample_blocks_max) token, blocks done, per-block argmax index, empty on CPU
+    std::span<int>          token_ring;      // (token_ring_size) device ring of input tokens, empty on CPU
+    std::vector<int>        token_ring_host; // (token_ring_size) the same ring for the CPU path
+    DeviceQueue *           queue;           // nullptr on CPU
     std::vector<float>      logits;          // (vocab_size)
 
     explicit RunState(const Config & c, device_type device = DEVICE_TYPE_CPU);
@@ -140,6 +150,16 @@ struct Sampler;
 // next token from the logits of the last forward or forward_queue; on CUDA it samples on the GPU and waits for it
 int sample_next(RunState & state, Sampler & sampler);
 
+// overlap scheduling, the token of pos means the input token at pos:
+//   generate_start(pos, token)  sets the token of pos, e.g. the last prompt token after a blocking prefill
+//   generate_queue(pos)         queues the forward pass of pos on the token of pos, and sampling of the token of pos + 1;
+//                               on CUDA it returns before the GPU is done, r is drawn from sampler here
+//   generate_result(pos)        returns the token of pos, on CUDA it waits for it
+// the token of pos must be read with generate_result before generate_queue(pos + token_ring_size - 1) reuses its slot
+void generate_start (RunState & state, int pos, int token);
+void generate_queue (const Model & model, RunState & state, Sampler & sampler, int pos);
+int  generate_result(RunState & state, int pos);
+
 #ifdef BLLAMA_CUDA
 // defined in model-cuda.cu, all pointers and spans are device memory
 float * device_alloc_cuda(size_t n);
@@ -173,4 +193,24 @@ void forward_queue_cuda(const Model & model, RunState & state, int token, int po
 
 // samples from state.logits_device with sample_cuda and copies the token back, so it waits for the GPU
 int sample_next_cuda(RunState & state, float temperature, float r);
+
+// copy stream, a sampled and a copied event per slot, and n_slots pinned host ints
+DeviceQueue * queue_init_cuda(int n_slots);
+void          queue_free_cuda(DeviceQueue * queue);
+
+// x (dim) = row *token of table (vocab_size, dim), the token id is read on the GPU, so the CPU does not need it
+void embed_cuda(std::span<float> x, std::span<const float> table, const int * token, int dim);
+
+// forward_queue_cuda with the input token read from token_ring[slot] on the GPU
+void forward_queue_slot_cuda(const Model & model, RunState & state, int slot, int pos);
+
+// queues sampling of state.logits_device into token_ring[slot] (same picks as sample_cuda), then the 4-byte copy of
+// that slot to the host on the copy stream; returns without waiting
+void sample_queue_cuda(RunState & state, float temperature, float r, int slot);
+
+// waits until the copy queued by sample_queue_cuda for slot reached the host, returns the token
+int token_result_cuda(RunState & state, int slot);
+
+// writes token into token_ring[slot], ordered before any later work on the compute stream
+void token_set_cuda(RunState & state, int slot, int token);
 #endif // BLLAMA_CUDA
