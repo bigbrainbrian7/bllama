@@ -61,7 +61,7 @@ RunState::RunState(const Config & c, device_type device) : device(device) {
     const size_t vocab_size = c.vocab_size;
     const size_t logits_device_size = device == DEVICE_TYPE_CPU ? 0 : vocab_size;
     const size_t partials_size      = device == DEVICE_TYPE_CPU ? 0 : 2 * sample_blocks_max;
-    const size_t scratch_size       = device == DEVICE_TYPE_CPU ? 0 : 2 + sample_blocks_max;
+    const size_t scratch_size       = device == DEVICE_TYPE_CPU ? 0 : 1 + sample_blocks_max;
     const size_t ring_size          = device == DEVICE_TYPE_CPU ? 0 : token_ring_size;
     const size_t pos_size           = device == DEVICE_TYPE_CPU ? 0 : 1;
     const size_t draws_size         = device == DEVICE_TYPE_CPU ? 0 : static_cast<size_t>(c.seq_len);
@@ -97,7 +97,7 @@ RunState::RunState(const Config & c, device_type device) : device(device) {
     queue = nullptr;
 #ifdef BLLAMA_CUDA
     if (device == DEVICE_TYPE_CUDA) {
-        queue = queue_init_cuda(token_ring_size);
+        queue = queue_init_cuda();
     }
 #endif // BLLAMA_CUDA
 
@@ -115,7 +115,6 @@ RunState::~RunState() {
 
 Block::Block(
     int layer_i,
-    std::span<const float> embedding_table,
     std::span<const float> rms_attention_weights,
     std::span<const float> rms_ffn_weights,
     std::span<const float> wq,
@@ -127,7 +126,6 @@ Block::Block(
     std::span<const float> w3
 )
     : _layer_i(layer_i),
-      _embedding_table(embedding_table),
       _rms_attention_weights(rms_attention_weights),
       _rms_ffn_weights(rms_ffn_weights),
       _wq(wq),
@@ -138,8 +136,6 @@ Block::Block(
       _w2(w2),
       _w3(w3)
 {}
-
-Block::~Block() = default;
 
 // points the model and block spans into the mmap, no copies
 static void memory_map_weights(Model & model, bool shared_weights) {
@@ -188,7 +184,6 @@ static void memory_map_weights(Model & model, bool shared_weights) {
     for (size_t i = 0; i < n_layers; i++) {
         model.blocks.emplace_back(
             static_cast<int>(i),
-            model.token_embedding_table,
             std::span<const float>(rms_att_base + i * rms_size, rms_size),
             std::span<const float>(rms_ffn_base + i * rms_size, rms_size),
             std::span<const float>(wq_base      + i * wq_size,  wq_size),
@@ -454,18 +449,6 @@ std::vector<float> & forward(const Model & model, RunState & state, int token, i
     return forward_cpu(model, state, token, pos);
 }
 
-void forward_queue(const Model & model, RunState & state, int token, int pos) {
-    assert(model.device == state.device);
-#ifdef BLLAMA_CUDA
-    if (model.device == DEVICE_TYPE_CUDA) {
-        forward_queue_cuda(model, state, token, pos);
-        return;
-    }
-#endif // BLLAMA_CUDA
-    assert(model.device == DEVICE_TYPE_CPU);
-    forward_cpu(model, state, token, pos);
-}
-
 void generate_start(const Model & model, RunState & state, Sampler & sampler, int pos, int token) {
     assert(model.device == state.device);
 #ifdef BLLAMA_CUDA
@@ -510,16 +493,4 @@ int generate_result(RunState & state, int pos) {
     }
 #endif // BLLAMA_CUDA
     return state.token_ring_host[static_cast<size_t>(slot)];
-}
-
-int sample_next(RunState & state, Sampler & sampler) {
-#ifdef BLLAMA_CUDA
-    if (state.device == DEVICE_TYPE_CUDA) {
-        // drawn on the CPU only when sampling, like Sampler::sample, so both paths use the same random stream
-        const float r = sampler.temperature == 0.0f ? 0.0f : sampler.draw();
-        return sample_next_cuda(state, sampler.temperature, r);
-    }
-#endif // BLLAMA_CUDA
-    assert(state.device == DEVICE_TYPE_CPU);
-    return sampler.sample(state.logits);
 }

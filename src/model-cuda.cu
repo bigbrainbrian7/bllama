@@ -143,19 +143,6 @@ void swiglu_cuda(std::span<float> gate, std::span<const float> up) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-static __global__ void add_kernel(float * x, const float * y, int n) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) {
-        x[i] += y[i];
-    }
-}
-
-void add_cuda(std::span<float> x, std::span<const float> y) {
-    const int n = static_cast<int>(x.size());
-    add_kernel<<<(n + block_size - 1) / block_size, block_size>>>(x.data(), y.data(), n);
-    CUDA_CHECK(cudaGetLastError());
-}
-
 // one block per head: threads split the positions 0..*pos_ptr for the scores, then split head_dim for the weighted sum
 static __global__ void attention_kernel(float * xb, float * att, const float * q, const float * key, const float * value, const int * pos_ptr, int head_dim, int kv_dim, int kv_mul, int seq_len) {
     const int pos = *pos_ptr;
@@ -411,21 +398,17 @@ static __device__ float block_scan_exclusive(float v, float & total) {
 
 static constexpr int sample_block_size = 1024;
 
-// only thread 0 of the last block calls it: writes the token, resets the blocks-done counter, and with pos_ptr
-// writes into the ring slot after *pos_ptr and then advances *pos_ptr
-static __device__ void sample_finish(int token, int * out, int * scratch, int * pos_ptr, int * ring) {
-    if (pos_ptr != nullptr) {
-        out = ring + (*pos_ptr + 1) % token_ring_size;
-        *pos_ptr += 1;
-    }
-    *out       = token;
-    scratch[1] = 0;
+// only thread 0 of the last block calls it: writes the token into the ring slot after *pos_ptr, advances *pos_ptr,
+// and resets the blocks-done counter
+static __device__ void sample_finish(int token, int * scratch, int * pos_ptr, int * ring) {
+    ring[(*pos_ptr + 1) % token_ring_size] = token;
+    *pos_ptr  += 1;
+    scratch[0] = 0;
 }
 
 // each block reduces one chunk of the logits to a partial result, the last block to finish combines them:
-// argmax for temperature 0, else softmax sampling, where each block's sum is rescaled to the global max; the token goes to *out;
-// with pos_ptr, r is draws[*pos_ptr] and the token goes to the ring (see sample_finish)
-static __global__ void sample_kernel(const float * logits, int n, float temperature, float r, const float * draws, int * pos_ptr, int * ring, float * partials, int * scratch, int * out) {
+// argmax for temperature 0, else softmax sampling with r = draws[*pos_ptr], where each block's sum is rescaled to the global max
+static __global__ void sample_kernel(const float * logits, int n, float temperature, const float * draws, int * pos_ptr, int * ring, float * partials, int * scratch) {
     const int  chunk  = (n + gridDim.x - 1) / gridDim.x;
     const int  begin  = min(static_cast<int>(blockIdx.x) * chunk, n);
     const int  end    = min(begin + chunk, n);
@@ -444,7 +427,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
         block_reduce_argmax(v, i);
         if (threadIdx.x == 0) {
             partials[2 * blockIdx.x] = v;
-            scratch[2 + blockIdx.x]  = i;
+            scratch[1 + blockIdx.x]  = i;
         }
     } else {
         float m = -INFINITY;
@@ -470,7 +453,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
     __shared__ bool is_last;
     if (threadIdx.x == 0) {
         __threadfence();
-        is_last = atomicAdd(&scratch[1], 1) == static_cast<int>(gridDim.x) - 1;
+        is_last = atomicAdd(&scratch[0], 1) == static_cast<int>(gridDim.x) - 1;
     }
     __syncthreads();
     if (!is_last) {
@@ -479,7 +462,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
 
     // written by other blocks, volatile reads skip a possibly stale L1
     const volatile float * part     = partials;
-    const volatile int *   part_i   = scratch + 2;
+    const volatile int *   part_i   = scratch + 1;
     const int              n_blocks = gridDim.x;
 
     if (greedy) {
@@ -493,7 +476,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
         }
         block_reduce_argmax(v, i);
         if (threadIdx.x == 0) {
-            sample_finish(i, out, scratch, pos_ptr, ring);
+            sample_finish(i, scratch, pos_ptr, ring);
         }
         return;
     }
@@ -513,7 +496,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
             total += part[2 * b + 1] > 0.0f ? part[2 * b + 1] * expf(part[2 * b] - mx) : 0.0f;
         }
         global_max = mx;
-        target     = (pos_ptr != nullptr ? draws[*pos_ptr] : r) * total;
+        target     = draws[*pos_ptr] * total;
         // like the CPU, rounding can leave the target past the end, then the last index is picked
         pick_block = -1;
         float base = 0.0f;
@@ -530,7 +513,7 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
     __syncthreads();
     if (pick_block < 0) {
         if (threadIdx.x == 0) {
-            sample_finish(n - 1, out, scratch, pos_ptr, ring);
+            sample_finish(n - 1, scratch, pos_ptr, ring);
         }
         return;
     }
@@ -579,37 +562,16 @@ static __global__ void sample_kernel(const float * logits, int n, float temperat
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        sample_finish(found != INT_MAX ? found : chunk_end - 1, out, scratch, pos_ptr, ring);
+        sample_finish(found != INT_MAX ? found : chunk_end - 1, scratch, pos_ptr, ring);
     }
 }
 
-static void sample_launch(std::span<const float> logits, float temperature, float r, const float * draws, int * pos, int * ring, int n_blocks, std::span<float> partials, std::span<int> scratch, int * out) {
+void sample_cuda(std::span<const float> logits, float temperature, std::span<const float> draws, int * pos, int n_blocks, std::span<float> partials, std::span<int> scratch, std::span<int> ring) {
     assert(n_blocks >= 1 && n_blocks <= sample_blocks_max);
-    assert(partials.size() >= 2 * static_cast<size_t>(n_blocks) && scratch.size() >= 2 + static_cast<size_t>(n_blocks));
-    sample_kernel<<<n_blocks, sample_block_size>>>(logits.data(), static_cast<int>(logits.size()), temperature, r, draws, pos, ring, partials.data(), scratch.data(), out);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-void sample_cuda(std::span<const float> logits, float temperature, float r, int n_blocks, std::span<float> partials, std::span<int> scratch) {
-    sample_launch(logits, temperature, r, nullptr, nullptr, nullptr, n_blocks, partials, scratch, scratch.data());
-}
-
-void sample_pos_cuda(std::span<const float> logits, float temperature, std::span<const float> draws, int * pos, int n_blocks, std::span<float> partials, std::span<int> scratch, std::span<int> ring) {
+    assert(partials.size() >= 2 * static_cast<size_t>(n_blocks) && scratch.size() >= 1 + static_cast<size_t>(n_blocks));
     assert(ring.size() == token_ring_size);
-    sample_launch(logits, temperature, 0.0f, draws.data(), pos, ring.data(), n_blocks, partials, scratch, nullptr);
-}
-
-// block count for sample_kernel
-static constexpr int sample_blocks = 8;
-
-int sample_next_cuda(RunState & state, float temperature, float r) {
-    trace_push("sample cuda");
-    sample_cuda(state.logits_device, temperature, r, sample_blocks, state.sample_partials, state.sample_scratch);
-    int token = 0;
-    // blocking copy, so it also waits for the forward pass and the sampling kernel
-    CUDA_CHECK(cudaMemcpy(&token, state.sample_scratch.data(), sizeof(int), cudaMemcpyDeviceToHost));
-    trace_pop();
-    return token;
+    sample_kernel<<<n_blocks, sample_block_size>>>(logits.data(), static_cast<int>(logits.size()), temperature, draws.data(), pos, ring.data(), partials.data(), scratch.data());
+    CUDA_CHECK(cudaGetLastError());
 }
 
 // writes pos to state.pos_device, ordered before later work on the compute stream
@@ -691,16 +653,15 @@ struct DeviceQueue {
     float           graph_temperature;
 };
 
-DeviceQueue * queue_init_cuda(int n_slots) {
-    assert(n_slots == token_ring_size);
+DeviceQueue * queue_init_cuda() {
     DeviceQueue * queue = new DeviceQueue();
     queue->graph = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&queue->copy, cudaStreamNonBlocking));
-    for (int i = 0; i < n_slots; i++) {
+    for (int i = 0; i < token_ring_size; i++) {
         CUDA_CHECK(cudaEventCreateWithFlags(&queue->sampled[i], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&queue->copied[i],  cudaEventDisableTiming));
     }
-    CUDA_CHECK(cudaMallocHost(&queue->host, n_slots * sizeof(int)));
+    CUDA_CHECK(cudaMallocHost(&queue->host, token_ring_size * sizeof(int)));
     return queue;
 }
 
@@ -733,18 +694,14 @@ static void token_copy_queue_cuda(RunState & state, int slot) {
     CUDA_CHECK(cudaEventRecord(queue.copied[slot], queue.copy));
 }
 
-void sample_queue_cuda(RunState & state, float temperature, float r, int slot) {
-    sample_launch(state.logits_device, temperature, r, nullptr, nullptr, nullptr, sample_blocks, state.sample_partials, state.sample_scratch, state.token_ring.data() + slot);
-    token_copy_queue_cuda(state, slot);
-}
-
 int token_result_cuda(RunState & state, int slot) {
     DeviceQueue & queue = *state.queue;
     CUDA_CHECK(cudaEventSynchronize(queue.copied[slot]));
     return queue.host[slot];
 }
 
-void token_set_cuda(RunState & state, int slot, int token) {
+// writes token into token_ring[slot], ordered before any later work on the compute stream
+static void token_set_cuda(RunState & state, int slot, int token) {
     // from pageable memory the source is staged before the call returns, so the local is safe to go out of scope
     CUDA_CHECK(cudaMemcpyAsync(state.token_ring.data() + slot, &token, sizeof(int), cudaMemcpyHostToDevice, cudaStreamPerThread));
 }
@@ -766,7 +723,7 @@ void token_graph_start_cuda(const Model & model, RunState & state, float tempera
     CUDA_CHECK(cudaStreamBeginCapture(cudaStreamPerThread, cudaStreamCaptureModeThreadLocal));
     embed_cuda(state.x, model.token_embedding_table, state.token_ring.data(), state.pos_device.data(), model.config.dim);
     forward_layers_cuda(model, state);
-    sample_pos_cuda(state.logits_device, temperature, state.draws, state.pos_device.data(), sample_blocks, state.sample_partials, state.sample_scratch, state.token_ring);
+    sample_cuda(state.logits_device, temperature, state.draws, state.pos_device.data(), sample_blocks, state.sample_partials, state.sample_scratch, state.token_ring);
     CUDA_CHECK(cudaStreamEndCapture(cudaStreamPerThread, &graph));
     if (queue.graph != nullptr) {
         CUDA_CHECK(cudaGraphExecDestroy(queue.graph));

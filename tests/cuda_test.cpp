@@ -156,25 +156,29 @@ void test_matmul() {
     }
 }
 
-// o += w @ x in one launch must equal matmul_cuda into a temporary followed by add_cuda, bit for bit
+// o += w @ x in one launch must equal matmul_cuda into a temporary followed by an add, bit for bit;
+// one float add rounds the same on host and device
 void check_matmul_add(const char * name, int n, int d) {
     std::mt19937 rng(17);
     const std::vector<float> o_start = random_vector(rng, static_cast<size_t>(d));
     const DeviceVector x(random_vector(rng, static_cast<size_t>(n)));
     const DeviceVector w(random_vector(rng, static_cast<size_t>(d) * n));
 
-    // nonzero starting values, so a kernel that overwrites o instead of adding into it fails
-    const DeviceVector o_ref{o_start};
     const DeviceVector tmp{std::vector<float>(static_cast<size_t>(d))};
     matmul_cuda(tmp.span(), x.span(), w.span(), n, d);
-    add_cuda(o_ref.span(), tmp.span());
+    // nonzero starting values, so a kernel that overwrites o instead of adding into it fails
+    std::vector<float> o_ref = o_start;
+    const std::vector<float> product = tmp.download();
+    for (size_t i = 0; i < o_ref.size(); i++) {
+        o_ref[i] += product[i];
+    }
 
     const DeviceVector o{o_start};
     matmul_add_cuda(o.span(), x.span(), w.span(), n, d);
 
     char test[64];
     std::snprintf(test, sizeof(test), "matmul_add %s", name);
-    expect_equal(test, o.download(), o_ref.download());
+    expect_equal(test, o.download(), o_ref);
 }
 
 void test_matmul_add() {
@@ -289,7 +293,7 @@ void test_rope() {
     }
 }
 
-void test_swiglu_add() {
+void test_swiglu() {
     std::mt19937 rng(3);
     // 1000 = 3 * 256 + 232, so the last block is partly empty
     std::vector<float> gate = random_vector(rng, 1000);
@@ -299,15 +303,6 @@ void test_swiglu_add() {
     swiglu(gate, up);
     swiglu_cuda(gate_dev.span(), up_dev.span());
     expect_close("swiglu", gate_dev.download(), gate, tolerance_swiglu);
-
-    std::vector<float> x = random_vector(rng, 1000);
-    const DeviceVector x_dev(x);
-    for (size_t i = 0; i < x.size(); i++) {
-        x[i] += up[i];
-    }
-    add_cuda(x_dev.span(), up_dev.span());
-    // one rounding per element on both sides
-    expect_equal("add", x_dev.download(), x);
 }
 
 struct AttentionCase {
@@ -568,23 +563,16 @@ void test_synthetic_model() {
     unlink(path);
 }
 
-// sampled token read back from scratch[0]
-int read_token(const DeviceVector & scratch) {
-    float bits = 0.0f;
-    device_copy_from_cuda(&bits, scratch.data, 1);
-    int token = 0;
-    std::memcpy(&token, &bits, sizeof(token));
-    return token;
-}
-
-// runs sample_cuda on logits with the given block count and returns the token
+// runs sample_cuda at pos 0 with draws[0] = r and the given block count, returns the token from ring slot 1
 int sample_on_gpu(const DeviceVector & logits, float temperature, float r, int n_blocks) {
-    // zero-filled, so the blocks-done counter starts at 0
+    // zero-filled, so the blocks-done counter and pos start at 0
     const DeviceVector partials(std::vector<float>(2 * sample_blocks_max));
-    const DeviceVector scratch(std::vector<float>(2 + sample_blocks_max));
-    const std::span<int> scratch_ints(reinterpret_cast<int *>(scratch.data), scratch.size);
-    sample_cuda(logits.span(), temperature, r, n_blocks, partials.span(), scratch_ints);
-    return read_token(scratch);
+    const DeviceVector scratch(std::vector<float>(1 + sample_blocks_max));
+    const DeviceVector draws{std::vector<float>{r}};
+    const DeviceVector ring{std::vector<float>(token_ring_size)};
+    const DeviceVector pos{std::vector<float>(1)};
+    sample_cuda(logits.span(), temperature, draws.span(), int_span(pos).data(), n_blocks, partials.span(), int_span(scratch), int_span(ring));
+    return read_int(ring.data + 1);
 }
 
 // float64 cdf of softmax(logits / temperature), to tell a real mismatch from one at a bucket edge
@@ -774,15 +762,17 @@ void test_sample_no_mass() {
 }
 
 // r within 4 float steps of exact bucket edges, where rounding decides the pick: a far pick means the
-// thread ranges in sample_kernel left a gap; one pair of buffers is reused, so each call must reset the counter
+// thread ranges in sample_kernel left a gap; one set of buffers is reused, so each call must reset the counter
 void test_sample_edge_sweep() {
     std::mt19937 rng(13);
     const std::vector<float>  logits = random_vector(rng, 32000, -5.0f, 5.0f);
     const std::vector<double> cdf    = softmax_cdf(logits, 1.0f);
     const DeviceVector logits_dev(logits);
     const DeviceVector partials(std::vector<float>(2 * sample_blocks_max));
-    const DeviceVector scratch(std::vector<float>(2 + sample_blocks_max));
-    const std::span<int> scratch_ints(reinterpret_cast<int *>(scratch.data), scratch.size);
+    const DeviceVector scratch(std::vector<float>(1 + sample_blocks_max));
+    const DeviceVector draws{std::vector<float>(1)};
+    const DeviceVector ring{std::vector<float>(token_ring_size)};
+    const DeviceVector pos{std::vector<float>(1)};
     std::uniform_int_distribution<int> edge(0, static_cast<int>(logits.size()) - 2);
 
     const int block_counts[] = {1, 8, sample_blocks_max};
@@ -793,8 +783,10 @@ void test_sample_edge_sweep() {
                 r = std::nextafter(r, 0.0f);
             }
             for (int step = 0; step < 9 && r < 1.0f; step++, r = std::nextafter(r, 2.0f)) {
-                sample_cuda(logits_dev.span(), 1.0f, r, n_blocks, partials.span(), scratch_ints);
-                const int actual = read_token(scratch);
+                device_copy_to_cuda(draws.data, &r, 1);
+                write_int(pos.data, 0);
+                sample_cuda(logits_dev.span(), 1.0f, draws.span(), int_span(pos).data(), n_blocks, partials.span(), int_span(scratch), int_span(ring));
+                const int actual = read_int(ring.data + 1);
                 const int exact  = exact_pick(cdf, r);
                 if (!same_or_edge(actual, exact, r, cdf, tolerance_sample_edge)) {
                     std::fprintf(stderr, "sample edge sweep blocks %d: r=%.9f gives %d, exact %d\n", n_blocks, r, actual, exact);
@@ -849,67 +841,37 @@ void test_sample_nan() {
     }
 }
 
-// greedy generation with GPU sampling follows the CPU, apart from near-ties
-void test_sample_next(const Model & host, const Model & cuda) {
-    RunState state_host(host.config);
-    RunState state_cuda(cuda.config, DEVICE_TYPE_CUDA);
-    Sampler sampler_host(host.config.vocab_size, 0.0f, 0);
-    Sampler sampler_cuda(cuda.config.vocab_size, 0.0f, 0);
-
-    int token = 1;
-    for (int pos = 0; pos < host.config.seq_len; pos++) {
-        forward_queue(host, state_host, token, pos);
-        forward_queue(cuda, state_cuda, token, pos);
-        const std::vector<float> logits = state_host.logits;
-        const int expected = sample_next(state_host, sampler_host);
-        const int actual   = sample_next(state_cuda, sampler_cuda);
-        const float gap = std::fabs(logits[static_cast<size_t>(expected)] - logits[static_cast<size_t>(actual)]) / std::max(1.0f, std::fabs(logits[static_cast<size_t>(expected)]));
-        if (actual != expected && !(gap <= tolerance_forward)) {
-            std::fprintf(stderr, "sample_next pos %d: %d, expected %d\n", pos, actual, expected);
-            failures++;
-            return;
-        }
-        token = actual;
-    }
+// one sampling step on the logits of forward(cuda, state, token, pos), like a token graph replay; waits for the token
+int sample_blocking(RunState & state, Sampler & sampler, int pos) {
+    // drawn only when sampling and in pos order, like generate_start
+    const float r = sampler.temperature == 0.0f ? 0.0f : sampler.draw();
+    device_copy_to_cuda(state.draws.data() + pos, &r, 1);
+    sample_cuda(state.logits_device, sampler.temperature, state.draws, state.pos_device.data(), sample_blocks, state.sample_partials, state.sample_scratch, state.token_ring);
+    return read_int(reinterpret_cast<const float *>(state.token_ring.data() + (pos + 1) % token_ring_size));
 }
 
-// T = 1 through the production path, forward_queue + sample_next, with both backends fed the same tokens:
-// each GPU pick must match the exact pick for the r its sampler drew, and both samplers must draw in step
-void test_sample_next_temperature(const Model & host, const Model & cuda) {
+// T = 1 on model logits, which are far more peaked than the random ones above: each pick must match the exact pick for its r
+void test_sample_model(const Model &, const Model & cuda) {
     const int      n = cuda.config.vocab_size;
     const uint64_t seeds[] = {1, 2, 3};
     for (const uint64_t seed: seeds) {
-        RunState state_host(host.config);
-        RunState state_cuda(cuda.config, DEVICE_TYPE_CUDA);
-        Sampler sampler_host(n, 1.0f, seed);
-        Sampler sampler_cuda(n, 1.0f, seed);
-        // a third sampler with the same seed replays the r values the other two draw
+        RunState state(cuda.config, DEVICE_TYPE_CUDA);
+        Sampler sampler(n, 1.0f, seed);
+        // a second sampler with the same seed replays the r values the first one draws
         Sampler sampler_ref(n, 1.0f, seed);
-        std::vector<float> logits(static_cast<size_t>(n));
 
         int token = 1;
         for (int pos = 0; pos < cuda.config.seq_len; pos++) {
-            forward_queue(host, state_host, token, pos);
-            forward_queue(cuda, state_cuda, token, pos);
-            // the GPU samples its own logits, so the reference pick is built from those
-            device_copy_from_cuda(logits.data(), state_cuda.logits_device.data(), logits.size());
-            const std::vector<double> cdf = softmax_cdf(logits, 1.0f);
-
+            // the GPU samples the same logits that forward copies to the host
+            const std::vector<double> cdf = softmax_cdf(forward(cuda, state, token, pos), 1.0f);
             const float r      = sampler_ref.draw();
-            const int   actual = sample_next(state_cuda, sampler_cuda);
-            sample_next(state_host, sampler_host);
+            const int   actual = sample_blocking(state, sampler, pos);
             if (actual < 0 || actual >= n || !same_or_edge(actual, exact_pick(cdf, r), r, cdf, tolerance_sample_edge)) {
-                std::fprintf(stderr, "sample_next T=1 seed %d pos %d: %d, exact %d (r=%.7f)\n", static_cast<int>(seed), pos, actual, exact_pick(cdf, r), r);
+                std::fprintf(stderr, "sample model T=1 seed %d pos %d: %d, exact %d (r=%.7f)\n", static_cast<int>(seed), pos, actual, exact_pick(cdf, r), r);
                 failures++;
                 return;
             }
             token = actual;
-        }
-        // one draw per token on both paths, so the streams end in the same place
-        const float next_ref = sampler_ref.draw();
-        if (sampler_cuda.draw() != next_ref || sampler_host.draw() != next_ref) {
-            std::fprintf(stderr, "sample_next T=1 seed %d: samplers drew a different number of times\n", static_cast<int>(seed));
-            failures++;
         }
     }
 }
@@ -942,105 +904,7 @@ void test_embed() {
     }
 }
 
-// sample_queue_cuda + token_result_cuda pick like the sampler, and the two ring slots hold separate tokens:
-// both slots are queued before either is read
-void test_sample_queue() {
-    // a small config, only the logits and sampling buffers of the state are used
-    const Config c = {40, 100, 2, 4, 2, 301, 300};
-    RunState state(c, DEVICE_TYPE_CUDA);
-    std::mt19937 rng(19);
-    const std::vector<float> logits = random_vector(rng, static_cast<size_t>(c.vocab_size), -5.0f, 5.0f);
-    device_copy_to_cuda(state.logits_device.data(), logits.data(), logits.size());
-    std::vector<float> copy = logits;
-    const int greedy = Sampler(c.vocab_size, 0.0f, 0).sample_argmax(copy);
-    const std::vector<double> cdf = softmax_cdf(logits, 1.0f);
-
-    Sampler draws(c.vocab_size, 1.0f, 20);
-    for (int round = 0; round < 10; round++) {
-        const float r0 = draws.draw();
-        const float r1 = draws.draw();
-        // reused slots across rounds, so stale results from the last round would show
-        sample_queue_cuda(state, 1.0f, r0, 0);
-        sample_queue_cuda(state, 0.0f, 0.0f, 1);
-        const int sampled = token_result_cuda(state, 0);
-        const int argmax  = token_result_cuda(state, 1);
-        if (argmax != greedy || !same_or_edge(sampled, exact_pick(cdf, r0), r0, cdf, tolerance_sample_edge)) {
-            std::fprintf(stderr, "sample_queue round %d: slot 0 gives %d (exact %d), slot 1 gives %d (argmax %d)\n", round, sampled, exact_pick(cdf, r0), argmax, greedy);
-            failures++;
-            return;
-        }
-        sample_queue_cuda(state, 1.0f, r1, 1);
-        if (!same_or_edge(token_result_cuda(state, 1), exact_pick(cdf, r1), r1, cdf, tolerance_sample_edge)) {
-            std::fprintf(stderr, "sample_queue round %d: slot 1 resampled wrong\n", round);
-            failures++;
-            return;
-        }
-    }
-}
-
-// overlap scheduling must give exactly the tokens of the one-at-a-time loop (forward_queue + sample_next):
-// same kernels in the same order and the same random draws, only the waiting moves
-void check_generate(const char * name, const Model & cuda, float temperature, int n_prompt) {
-    const Config & c = cuda.config;
-    std::mt19937 rng(21);
-    std::uniform_int_distribution<int> dist(0, c.vocab_size - 1);
-    std::vector<int> prompt = {1};
-    while (static_cast<int>(prompt.size()) < n_prompt) {
-        prompt.push_back(dist(rng));
-    }
-
-    // reference: blocking prefill, then one token at a time
-    std::vector<int> expected;
-    {
-        RunState state(c, DEVICE_TYPE_CUDA);
-        Sampler sampler(c.vocab_size, temperature, 22);
-        for (int pos = 0; pos + 1 < n_prompt; pos++) {
-            forward(cuda, state, prompt[static_cast<size_t>(pos)], pos);
-        }
-        int token = prompt.back();
-        for (int pos = n_prompt - 1; pos + 1 < c.seq_len; pos++) {
-            forward_queue(cuda, state, token, pos);
-            token = sample_next(state, sampler);
-            expected.push_back(token);
-        }
-    }
-
-    // overlap scheduling: queue pos + 1 before reading the token of pos
-    std::vector<int> actual;
-    {
-        RunState state(c, DEVICE_TYPE_CUDA);
-        Sampler sampler(c.vocab_size, temperature, 22);
-        for (int pos = 0; pos + 1 < n_prompt; pos++) {
-            forward(cuda, state, prompt[static_cast<size_t>(pos)], pos);
-        }
-        generate_start(cuda, state, sampler, n_prompt - 1, prompt.back());
-        generate_queue(cuda, state, sampler, n_prompt - 1);
-        for (int pos = n_prompt; pos < c.seq_len; pos++) {
-            if (pos + 1 < c.seq_len) {
-                generate_queue(cuda, state, sampler, pos);
-            }
-            actual.push_back(generate_result(state, pos));
-        }
-    }
-
-    for (size_t i = 0; i < expected.size(); i++) {
-        if (i >= actual.size() || actual[i] != expected[i]) {
-            std::fprintf(stderr, "generate %s pos %d: %d, expected %d\n", name, n_prompt + static_cast<int>(i), i < actual.size() ? actual[i] : -1, expected[i]);
-            failures++;
-            return;
-        }
-    }
-}
-
-void test_generate(const Model &, const Model & cuda) {
-    check_generate("greedy no prefill", cuda, 0.0f, 1);
-    check_generate("greedy prefill 9",  cuda, 0.0f, 9);
-    check_generate("T=1 no prefill",    cuda, 1.0f, 1);
-    check_generate("T=1 prefill 9",     cuda, 1.0f, 9);
-}
-
-
-// sample_pos_cuda picks like sample_cuda with r = draws[pos], writes only the next ring slot and advances pos by one;
+// at pos, sample_cuda picks like at pos 0 with r = draws[pos], writes only the next ring slot and advances pos by one;
 // scratch and partials are reused across calls, so a blocks-done counter that is not reset shows
 void test_sample_pos() {
     constexpr int n         = 301;
@@ -1051,7 +915,7 @@ void test_sample_pos() {
     const std::vector<float> draws = random_vector(rng, n_draws, 0.0f, 1.0f);
     const DeviceVector draws_dev(draws);
     const DeviceVector partials{std::vector<float>(2 * sample_blocks_max)};
-    const DeviceVector scratch{std::vector<float>(2 + sample_blocks_max)};
+    const DeviceVector scratch{std::vector<float>(1 + sample_blocks_max)};
     const DeviceVector ring{std::vector<float>(token_ring_size)};
     const DeviceVector pos_dev{std::vector<float>(1)};
 
@@ -1065,7 +929,7 @@ void test_sample_pos() {
                 write_int(ring.data,     sentinel);
                 write_int(ring.data + 1, sentinel);
                 write_int(pos_dev.data, pos);
-                sample_pos_cuda(logits.span(), temperature, draws_dev.span(), int_span(pos_dev).data(), n_blocks, partials.span(), int_span(scratch), int_span(ring));
+                sample_cuda(logits.span(), temperature, draws_dev.span(), int_span(pos_dev).data(), n_blocks, partials.span(), int_span(scratch), int_span(ring));
 
                 const int expected = sample_on_gpu(logits, temperature, temperature == 0.0f ? 0.0f : draws[static_cast<size_t>(pos)], n_blocks);
                 const int actual   = read_int(ring.data + slot_out);
@@ -1092,7 +956,7 @@ std::vector<int> make_prompt(const Config & c, int n_prompt) {
     return prompt;
 }
 
-// blocking prefill, then forward_queue + sample_next one token at a time on state, which may be used
+// blocking prefill, then forward + sample_blocking one token at a time on state, which may be used
 std::vector<int> generate_blocking(const Model & cuda, RunState & state, const std::vector<int> & prompt, float temperature, int n_positions) {
     Sampler sampler(cuda.config.vocab_size, temperature, 22);
     const int n_prompt = static_cast<int>(prompt.size());
@@ -1102,8 +966,8 @@ std::vector<int> generate_blocking(const Model & cuda, RunState & state, const s
     std::vector<int> tokens;
     int token = prompt.back();
     for (int pos = n_prompt - 1; pos + 1 < n_positions; pos++) {
-        forward_queue(cuda, state, token, pos);
-        token = sample_next(state, sampler);
+        forward(cuda, state, token, pos);
+        token = sample_blocking(state, sampler, pos);
         tokens.push_back(token);
     }
     return tokens;
@@ -1347,34 +1211,31 @@ struct TestCase {
 };
 
 const TestCase tests[] = {
-    {"matmul",                  TEST_TIER_UNIT,        test_matmul,                  nullptr},
-    {"matmul_qkv",              TEST_TIER_UNIT,        test_matmul_qkv,              nullptr},
-    {"matmul_add",              TEST_TIER_UNIT,        test_matmul_add,              nullptr},
-    {"rmsnorm",                 TEST_TIER_UNIT,        test_rmsnorm,                 nullptr},
-    {"rope",                    TEST_TIER_UNIT,        test_rope,                    nullptr},
-    {"swiglu_add",              TEST_TIER_UNIT,        test_swiglu_add,              nullptr},
-    {"attention",               TEST_TIER_UNIT,        test_attention,               nullptr},
-    {"sample_argmax",           TEST_TIER_UNIT,        test_sample_argmax,           nullptr},
-    {"sample_temperature",      TEST_TIER_UNIT,        test_sample_temperature,      nullptr},
-    {"sample_edges",            TEST_TIER_UNIT,        test_sample_edges,            nullptr},
-    {"sample_no_mass",          TEST_TIER_UNIT,        test_sample_no_mass,          nullptr},
-    {"sample_nan",              TEST_TIER_UNIT,        test_sample_nan,              nullptr},
-    {"embed",                   TEST_TIER_UNIT,        test_embed,                   nullptr},
-    {"sample_queue",            TEST_TIER_UNIT,        test_sample_queue,            nullptr},
-    {"sample_pos",              TEST_TIER_UNIT,        test_sample_pos,              nullptr},
-    {"token_graph_synthetic",   TEST_TIER_UNIT,        test_token_graph_synthetic,   nullptr},
-    {"sample_edge_sweep",       TEST_TIER_INTEGRATION, test_sample_edge_sweep,       nullptr},
-    {"synthetic_model",         TEST_TIER_INTEGRATION, test_synthetic_model,         nullptr},
-    {"model_upload",            TEST_TIER_INTEGRATION, nullptr,                      test_model_upload},
-    {"forward",                 TEST_TIER_INTEGRATION, nullptr,                      test_forward},
-    {"state_reuse",             TEST_TIER_INTEGRATION, nullptr,                      test_state_reuse},
-    {"create_destroy",          TEST_TIER_INTEGRATION, nullptr,                      test_create_destroy},
-    {"sample_next",             TEST_TIER_INTEGRATION, nullptr,                      test_sample_next},
-    {"sample_next_temperature", TEST_TIER_INTEGRATION, nullptr,                      test_sample_next_temperature},
-    {"generate",                TEST_TIER_INTEGRATION, nullptr,                      test_generate},
-    {"token_graph",             TEST_TIER_INTEGRATION, nullptr,                      test_token_graph},
-    {"token_graph_recapture",   TEST_TIER_INTEGRATION, nullptr,                      test_token_graph_recapture},
-    {"overlap_graph",           TEST_TIER_INTEGRATION, nullptr,                      test_overlap_graph},
+    {"matmul",                TEST_TIER_UNIT,        test_matmul,                nullptr},
+    {"matmul_qkv",            TEST_TIER_UNIT,        test_matmul_qkv,            nullptr},
+    {"matmul_add",            TEST_TIER_UNIT,        test_matmul_add,            nullptr},
+    {"rmsnorm",               TEST_TIER_UNIT,        test_rmsnorm,               nullptr},
+    {"rope",                  TEST_TIER_UNIT,        test_rope,                  nullptr},
+    {"swiglu",                TEST_TIER_UNIT,        test_swiglu,                nullptr},
+    {"attention",             TEST_TIER_UNIT,        test_attention,             nullptr},
+    {"sample_argmax",         TEST_TIER_UNIT,        test_sample_argmax,         nullptr},
+    {"sample_temperature",    TEST_TIER_UNIT,        test_sample_temperature,    nullptr},
+    {"sample_edges",          TEST_TIER_UNIT,        test_sample_edges,          nullptr},
+    {"sample_no_mass",        TEST_TIER_UNIT,        test_sample_no_mass,        nullptr},
+    {"sample_nan",            TEST_TIER_UNIT,        test_sample_nan,            nullptr},
+    {"embed",                 TEST_TIER_UNIT,        test_embed,                 nullptr},
+    {"sample_pos",            TEST_TIER_UNIT,        test_sample_pos,            nullptr},
+    {"token_graph_synthetic", TEST_TIER_UNIT,        test_token_graph_synthetic, nullptr},
+    {"sample_edge_sweep",     TEST_TIER_INTEGRATION, test_sample_edge_sweep,     nullptr},
+    {"synthetic_model",       TEST_TIER_INTEGRATION, test_synthetic_model,       nullptr},
+    {"model_upload",          TEST_TIER_INTEGRATION, nullptr,                    test_model_upload},
+    {"forward",               TEST_TIER_INTEGRATION, nullptr,                    test_forward},
+    {"state_reuse",           TEST_TIER_INTEGRATION, nullptr,                    test_state_reuse},
+    {"create_destroy",        TEST_TIER_INTEGRATION, nullptr,                    test_create_destroy},
+    {"sample_model",          TEST_TIER_INTEGRATION, nullptr,                    test_sample_model},
+    {"token_graph",           TEST_TIER_INTEGRATION, nullptr,                    test_token_graph},
+    {"token_graph_recapture", TEST_TIER_INTEGRATION, nullptr,                    test_token_graph_recapture},
+    {"overlap_graph",         TEST_TIER_INTEGRATION, nullptr,                    test_overlap_graph},
 };
 
 }  // namespace
